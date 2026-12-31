@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 The YouNiXNU Project
+
+schema_version = 1
+
+[variant]
+name = "reference"
+role = "reference"
+description = "Clean pass-through migration baseline preserving declared components, parameters, and order without extra debug flags."

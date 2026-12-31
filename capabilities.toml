@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 The YouNiXNU Project
+
+schema_version = 1
+
+[capabilities.kernel]
+allowed_configurations = ["DEVELOPMENT"]
+known_configurations = ["DEVELOPMENT", "DEBUG", "RELEASE"]
+required_tools = ["git", "make", "clang", "lld", "cmake", "ninja", "unifdef", "xcrun", "lzfse"]
+
+[capabilities.kernel.required_tools_by_os]
+linux = ["git", "make", "clang", "lld", "cmake", "ninja", "unifdef", "xcrun", "lzfse"]
+darwin = ["git", "make", "clang", "cmake", "ninja", "unifdef", "xcrun", "xcodebuild", "compression_tool"]
+
+[capabilities.release]
+disallowed_namespaces = ["local"]
+disallowed_variants = ["global:reference"]
+
+[capabilities.variants]
+forbidden_sections = ["hardware", "partitions", "board", "device", "toolchain"]
+forbidden_fields = [
+    "board.partition_layout",
+    "board.image_format",
+    "board.alignment_bytes",
+    "board.boot_chain",
+    "device.codename",
+    "device.vendor",
+    "device.soc",
+    "device.platform_path",
+    "toolchain",
+    "release_eligible",
+]
