@@ -1,0 +1,218 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!-- Copyright (C) 2026 The YouNiXNU Project -->
+
+# YouNiXNU Configuration and CLI Reference
+
+`build/bin/uni` validates every configuration file against `schema_version = 1`. Unknown keys, type mismatches, non-finite floats, leading or trailing whitespace, absolute paths (`/` or `~`), `.` or `..` segments, symlink escapes outside the workspace root, reserved built-in variable overrides (`TARGET_*`, `UNI_*`, `OUT_DIR`, `DEVICE_DIR`, `PLATFORM_DIR`, `RELEASE_ELIGIBLE`), and forbidden variant overrides fail immediately.
+
+## Discovery Layout
+
+| Artifact | Workspace Paths |
+| --- | --- |
+| Devices and products | `device/<vendor>/<codename>/{device.toml,BoardConfig.toml,products.toml}` |
+| OS profiles | `profiles/os/<release>.toml`, `.repo/manifests/profiles/os/<release>.toml` (override via `UNI_OS_PROFILE_DIRS`) |
+| Global variants | `build/profiles/variants/<name>.toml`, `profiles/variants/<name>.toml`, `.repo/manifests/profiles/variants/<name>.toml` |
+| Device variants | `device/<vendor>/<codename>/variants/<name>.toml` |
+| Local variants | `.uni/local/variants/<name>.toml` (untracked, never release-eligible) |
+| Release policy | `.repo/manifests/release-policy.toml` (override via `UNI_RELEASE_POLICY`) |
+| Capabilities | `build/capabilities.toml` |
+| Equivalence baselines | Passed via `--baseline` / `--l2-baseline` (optional `.repo/manifests/baselines/`) |
+
+- **Containment**: All configured workspace paths resolve inside the workspace root. `m clean` refuses symlinked `out/` or target directories. `envsetup.sh` supports a symlinked `build/` directory when its logical parent contains `.repo/` or `device/`.
+- **Timeouts**: `dtc`, `devicetree.generate`, `git`, and `patch` default to `120s` (override via `UNI_SUBPROCESS_TIMEOUT`). Optional compile timeout is set via `UNI_BUILD_TIMEOUT`.
+
+## Target Syntax and Output Layout
+
+- Format: `<product>-<release>-<variant>`
+- Identifiers (`<product>`, `<release>`, `<variant_name>`): `[a-z0-9_]+`.
+- `<variant>` accepts `<name>` or `<namespace>:<name>` where `<namespace>` is `global`, `device`, or `local`. Omitting `<namespace>` fails when more than one namespace defines `<name>`.
+- Output root: `out/<product>-<release>/<namespace>__<name>/`
+  - `manifests/`: `provenance.json`, `effective-config.json`, `artifact-manifest.json`, and `equivalence-report.json`.
+  - `logs/`: plain uncolored `uni-output_<timestamp>.<pid>.log` files (rotated, keeping the 8 newest).
+  - `dtb/`: `hardware.dtb`, `device-tree.adt`, `device-tree.normalized.adt`.
+  - `kernel/`: isolated `src/`, `obj/`, `logs/`, `legacy-tree/`, `legacy-device/`, and `empty-patches.list`.
+- `m clean` removes only `out/<product>-<release>/<namespace>__<name>/` (including `legacy-tree/` and `legacy-device/`). Shared `out/ipsw/` (or `UNI_IPSW_CACHE_DIR`) and `out/.locks/` are retained across cleans.
+
+## CLI and Logging
+
+```sh
+source build/envsetup.sh
+lunch <product>-<release>-<variant>
+m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] <nothing|dtb|kernel-prep|kernel|clean> [...]
+```
+
+| Flag or Env | Behavior |
+| --- | --- |
+| `-j <N>`, `--jobs <N>`, `UNI_JOBS`, `JOBS` | Parallel build job count (strict positive integer `>= 1`). Accepted before or after goals in `m` / `uni build`. |
+| `-q`, `--quiet` | Suppress non-essential `[INFO]` / `[STEP]` output. |
+| `-v`, `--verbose` | Emit additional diagnostic `[INFO]` lines. |
+| `--no-color`, `NO_COLOR`, `TERM=dumb` | Disable ANSI escape codes. Color is also disabled automatically on non-TTY streams, in saved log files, and on machine-readable output (`lunch --shell-env`, `lunch --list`, `get_build_var`). |
+
+Log tags follow `[TAG] message`:
+
+| Tag | Stream | Color |
+| --- | --- | --- |
+| `[INFO]`, `[STEP]` | `stdout` | Bright blue (`\033[94m`) |
+| `[PASS]`, `[OK]` | `stdout` | Green (`\033[32m`) |
+| `[WARN]` | `stderr` | Orange (`\033[38;5;208m`, 16-color fallback `\033[33m`) |
+| `[ERROR]`, `[FAILED]` | `stderr` | Red (`\033[31m`) |
+
+## `device.toml`
+
+Located at `device/<vendor>/<codename>/device.toml`.
+
+### `[device]`
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `codename` | string | Required `[a-z0-9_]+`; must match directory name. |
+| `vendor` | string | Required `[a-z0-9_]+`; must match parent vendor directory. |
+| `soc` | string | Required SoC identifier. |
+| `arch` | string | Required architecture string. |
+| `page_size` | integer | Optional positive page size in bytes (`4096` or `16384`). |
+| `platform_path` | rel path | Optional SoC platform repository path in workspace. |
+| `display_name` | string | Optional human-readable device name. |
+
+Optional tables: `[hardware]` (`min_cpu_freq_khz`, `max_cpu_freq_khz`, `thermal_limits`, `dts_entry`, `dts_include_dirs`, `adt_generator`, `adt_inputs`, `constraints`), `[components]` (`board`, `platform`), and `[provenance]` (`license_status`, `upstream_origin`, `notes`).
+
+## `BoardConfig.toml`
+
+Located at `device/<vendor>/<codename>/BoardConfig.toml`.
+
+### `[board]`
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `boot_chain` | string | Optional boot chain identifier. |
+| `image_format` | string | Optional boot image format. |
+| `alignment_bytes` | integer | Optional positive alignment in bytes. |
+| `boot_args` | list of string | Optional kernel boot arguments. |
+| `text_fixups` | list of string | Optional `<target>,<hex_offset>,<hex_old>,<hex_new>` fixups (matching byte lengths, under 160 chars). |
+| `defconfig` | string | Optional defconfig filename (resolved under `<device_dir>/configs/` or workspace). |
+| `config_fragments` | list of rel path | Optional Kconfig fragment files applied before `defconfig`. |
+| `partition_layout` | table | Optional scalar partition geometry (forbidden in variants). |
+
+### `[kernel]`
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `source_path` | rel path | Optional kernel source repository path (default `kernel/common`). |
+| `configuration` | string | Optional kernel configuration validated against `build/capabilities.toml`. |
+| `make_args` | list of string | Optional `KEY=VALUE` make arguments. |
+| `extra_cflags` | list of string | Optional compiler flags forwarded as `XNU_EXTRA_CFLAGS`. |
+| `arm64_link_addr` | string | Optional kernel link address. |
+| `arm64_plkseg_addr` | string | Optional prelink segment address. |
+| `large_memory_define` | string | Optional memory define flag. |
+| `driverkit_tag` | string | Optional upstream DriverKit header tag. |
+| `trustcache_tag` | string | Optional upstream TrustCache header tag. |
+| `target_arch` | string | Optional target architecture override. |
+| `build_entry` | rel path | Optional executable build entrypoint invoked by `m kernel`. |
+| `required_tools` | list of string | Optional host tool override (defaults to `capabilities.toml`). |
+| `legacy_adapter` | table | Optional declarative adapter configuration (see below). |
+
+### `[dtb]`, `[components]`, `[prelink]`, and `[vars]`
+
+- `[dtb]`: `dts`, `include_dirs`, `adt_tool`, `adt_pipeline`, `adt_config`, `adt_args`, `required_inputs`, `normalizations`.
+- `[components]`: `embedded_components` map.
+- `[prelink]`: `tool`, `kernel`, `slide`, `early_security_init`, `roots`, `kernelcache_sha256`, `extra_args`, `regression_policy`.
+- `[vars]`: scalar map (`string`, `int`, `bool`) excluding reserved built-in variable names.
+
+## `products.toml`
+
+Located at `device/<vendor>/<codename>/products.toml`. Declares one or more `[[product]]` tables with required keys `name` (`[a-z0-9_]+`), `supported_releases`, and `allowed_base_variants` (`<ns>:<name>`, never `local:`).
+
+Optional fields mirror `BoardConfig.toml` plus `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `baseline`, `build_entry`, `legacy_adapter`, `prelink`, and per-release override tables `[product.releases.<release>]`.
+
+## OS Profile (`<release>.toml`)
+
+Located at `profiles/os/<release>.toml` or `.repo/manifests/profiles/os/<release>.toml`.
+
+- `[os]`: required `id` (matches filename stem), `family`, `version`, `xnu_generation`; optional `build`, `abi_version`, `xnu_upstream_tag`, `display_name`.
+- `[kernel]`: optional `default_configuration`, `make_args`, `extra_cflags`, `arm64_link_addr`, `arm64_plkseg_addr`, `large_memory_define`, `driverkit_tag`, `trustcache_tag`, `boot_args`, `text_fixups`, `config_fragments`, `patch_series`.
+- `[components]`: optional `required`, `archive_order`.
+- `[external_inputs]`: optional `required`, `notes`.
+- `[vars]`: optional scalar map.
+
+## Variants (`<name>.toml`)
+
+Located in global, device, or `.uni/local/variants/` directories.
+
+- Single inheritance uses explicit `extends = "<namespace>:<name>"`: `global` extends `global:*` only; `device` extends `global:*` or same-device `device:*`; `local` extends any visible variant.
+- Cycles, cross-device references, implicit shadowing, and variants outside `product.allowed_base_variants` fail resolution.
+- Forbidden sections and fields: `[hardware]`, `[partitions]`, `[board]`, `[device]`, `[toolchain]`, reserved `[vars]` names, and `release_eligible`.
+- List edits require explicit `{ add = [...], remove = [...], replace = [...] }` tables (`replace` cannot combine with `add` or `remove`).
+- Overriding an existing scalar value requires listing its dotted path in `[override].fields`.
+
+## Patch Series (`series.toml`)
+
+Default stage order: `soc_patch_series` (`soc`) -> `os_patch_series` (`os`) -> `patch_series` (`device`). Patches apply strictly to the isolated copy `out/<product>-<release>/<ns>__<name>/kernel/src/` via isolated `git apply` (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `core.autocrlf=false`, `core.eol=lf`, `core.fileMode=true`, `core.symlinks=true`).
+
+- `device` scope requires declarative `series.toml` (plain-text `series` is rejected).
+- `soc` and `os` scopes accept `series.toml` (with optional `patch_root` and per-entry `root`) or read-only mirrored plain-text `series` files.
+
+## Release Policy (`release-policy.toml`)
+
+Located at `.repo/manifests/release-policy.toml` (override via `UNI_RELEASE_POLICY`).
+
+```toml
+schema_version = 1
+
+[policy]
+allowed_targets = []
+require_clean_worktree = true
+require_manifest_pins = true
+require_no_policy_override = true
+notes = "Default deny policy"
+```
+
+## Legacy Kernel Adapter (`[kernel.legacy_adapter]`)
+
+When `kernel.build_entry = "build/bin/uni-legacy-kernel"`, the adapter reads `[kernel.legacy_adapter]` (merged across `BoardConfig.toml`, `[[product]]`, and `[product.releases.<release>]`) and builds inside `out/<product>-<release>/<ns>__<name>/kernel/legacy-tree/` without modifying workspace source repositories or `kernel/src/`.
+
+### Subprocess Environment Contract
+
+`m kernel` exports `UNI_TOP`, `UNI_TARGET`, `UNI_KERNEL_SRC`, `UNI_KERNEL_OUT`, `UNI_KERNEL_OBJ`, `UNI_KERNEL_LOGS`, `UNI_EFFECTIVE_CONFIG`, `UNI_ARTIFACT_MANIFEST`, `UNI_KERNEL_CONFIGURATION`, `UNI_PYTHON`, `UNI_JOBS`, `JOBS`, `PYTHONDONTWRITEBYTECODE=1`, and `UNIXNU_SKIP_PATCHES=1`. The adapter also sets `LC_ALL=C`, `ZERO_AR_DATE=1`, `UNIXNU_PATCH_LIST=<out_dir>/kernel/empty-patches.list` (skipping legacy patch loops), scrubs inherited caller `XNU_*` variables, and pins `XNU_BOOTSTRAP=0` and `XNU_BOOT_PROGRESS=0` outside `bootstrap_env`.
+
+### Adapter Schema Keys
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `legacy_scripts_root` | rel path | Required script root copied into `legacy-tree/scripts/`. |
+| `script_overlays` | list of rel path | Optional script overlays copied in order over `legacy-tree/scripts/`. |
+| `symlink_dir_contents` | table | Maps `<legacy_dir>` to workspace source dirs whose children are symlinked into a real directory inside `legacy-tree/`. |
+| `device_symlink_dir_contents` | table | Optional overlay map staging `out/.../kernel/legacy-device/` as `UNIXNU_DEVICE`. |
+| `cow_dir_entries` | list of rel path | Workspace directories CoW-cloned into `legacy-tree/` excluding `.git` entries (stamped by worktree fingerprint and shared into `legacy-device/`) so writable build outputs never dirty source repositories or `.repo` metadata. |
+| `symlink_maps` | table | Maps `<legacy_rel_dest>` to `<workspace_rel_src>` symlinks inside `legacy-tree/`. |
+| `xnu_work_rel` | rel path | Optional XNU work path inside `legacy-tree/` (default `.cache/xnu-work`). |
+| `device_dir_rel` | rel path | Optional workspace path used as `UNIXNU_DEVICE` base. |
+| `os_profile_rel` | rel path | Optional OS profile path exported as `UNIXNU_OS_PROFILE`. |
+| `bootstrap_command` | list of string | Optional bootstrap command. |
+| `bootstrap_env` | table | Optional bootstrap-only environment variables. |
+| `bootstrap_required_outputs` | list of rel path | Files that must all exist to tolerate a non-zero bootstrap exit. |
+| `bootstrap_required_any_of` | list of list of rel path | Groups where at least one file per group must exist on non-zero bootstrap exit. |
+| `pre_archive_scripts` | list of string | Optional commands run after bootstrap and before `archives`. |
+| `archives` | list of string | Optional ordered archive commands (defaults to `components.archive_order`). |
+| `link_command` | list of string | Optional final kernel link command. |
+| `raw_kernel_output` | rel path | Required raw kernel output path inside `legacy-tree/`, copied to `kernel/obj/`. |
+| `prelink_enabled` | bool | Optional toggle (defaults to `true` when `prelink.tool` is set). |
+| `ipsw` | table | Optional partial HTTP Range KernelCache config (`url`, `build`, `product`, `version`, `device_class`, `chip_id`, `board_id`, `kernelcache_sha256`, `jobs`). |
+| `env` | table | Optional extra environment variables for all steps. |
+
+- **Placeholder expansion**: `{tree}` and `{top}` expand in `env`, `bootstrap_env`, and `XNU_*` string values parsed from defconfig or fragments (not inside command arrays; `component:<ID>` recipes expand `{tree}`, `{component}`, `{out}`).
+- **Build invalidation**: `.legacy-build-fingerprint.json` inside `legacy-tree/.cache/` hashes `source_tree_sha256`, `XNU_*` variables, `env`, `archive_steps`, `scripts_digest`, `prelink`, `active_page_size`, `extra_cflags`, and `make_args`. Any change wipes stale `build/xnu/ios-obj` objects and `.xnu-*-headers` / `.owner-data-mount-mode` stamps before compiling.
+- **Dry run**: `--dry-run` or `UNI_LEGACY_ADAPTER_DRY_RUN=1` assembles `legacy-tree/`, validates paths and scripts, writes `out/.../kernel/logs/legacy-adapter-plan.json`, and records `status = "dry_run"` in `artifact-manifest.json`.
+
+## L1-L4 Equivalence Verification (`uni verify equivalence`)
+
+```sh
+uni verify equivalence --target <product>-<release>-<variant> \
+    [--baseline <path>] [--l2-baseline <path>] [--l2-stage <stage>] \
+    [--l4-baseline <kernel.macho>] [--l4-raw-baseline <mach.unstripped>] \
+    [--levels l1,l2,l3,l4] [--allow-dev] [--report <path>] [--allow-external-report]
+```
+
+- **Live binding and disk re-hashing**: Re-resolves live workspace config and Git state under the per-target lock, verifies `artifact-manifest.json` bindings, and re-hashes `hardware.dtb`, `device-tree.adt`, `device-tree.normalized.adt`, `kernel/src/`, and `kernel/obj/` artifacts on disk.
+- **Formal acceptance gate**: Rejects missing manifest repos, dirty or ignored or empty-dir worktrees, unpinned repos, `local_manifests` overrides of `default.xml` projects, unmanifested root `profiles/` files, `UNI_ADT_UNIQUE_CHIP_ID`, `UNI_RELEASE_POLICY`, `UNI_KERNELCACHE`, `UNI_IPSW`, `UNI_LEGACY_ADAPTER_DRY_RUN`, and `local:` variants unless `--allow-dev` is passed.
+- **L2 digest (`uni-l2-v1`)**: Walks `kernel/src/` without following symlinks, excluding `.git` entries, recording POSIX path, type, executable bit (`mode & 0o111`, intentionally normalizing non-exec bits), file SHA-256, or symlink target.
+- **L3 digest**: Compares `hardware.dtb` SHA-256, normalized ADT SHA-256, node count, sorted node paths, `/device-tree/chosen` properties, total property count, and exact `normalizations_applied` list.
+- **L4 Mach-O comparison**: Pure-Python 64-bit little-endian Mach-O parser verifying `MH_MAGIC_64`, header fields and flags, `LC_SEGMENT_64` layout and section details, entrypoints (`LC_MAIN` / `LC_UNIXTHREAD`), `LC_SYMTAB` runtime symbols (filtering `N_STAB` debug paths; optional when both sides are prelinked `MH_FILESET`), and `__PRELINK_INFO` XML plist `CFBundleIdentifier` sets. Reports `byte_identical`, `structural_equivalent`, or `diff` with first mismatch and records external baselines as `<external>/<basename>` plus SHA-256.
