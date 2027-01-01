@@ -56,6 +56,15 @@ def _positive_int(raw: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _non_negative_int(raw: str) -> int:
+    cleaned = raw.strip()
+    if not cleaned.isascii() or not cleaned.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"Invalid integer '{raw}': expected a base-10 non-negative integer >= 0"
+        )
+    return int(cleaned, 10)
+
+
 def _parser_color_kwargs(raw_argv: list[str]) -> dict[str, bool]:
     if sys.version_info < (3, 14):
         return {}
@@ -82,6 +91,8 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
         "--data-gib",
         "--gpu-backend",
         "--data-ramdisk",
+        "--boot-menu-timeout",
+        "--boot-menu-theme",
         "--partition-gib",
     }
     bool_flags = {
@@ -134,6 +145,8 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
                     "--data-gib=",
                     "--gpu-backend=",
                     "--data-ramdisk=",
+                    "--boot-menu-timeout=",
+                    "--boot-menu-theme=",
                     "--partition-gib=",
                 )
             )
@@ -216,6 +229,8 @@ def _build_parser(raw_argv: list[str] | None = None) -> argparse.ArgumentParser:
     p_build.add_argument("--no-skip-setup", action="store_true", default=False, help="Do not mark Setup Assistant done")
     p_build.add_argument("--auto-login", action="store_true", default=False, help="Enable automatic login for --user-stdin account")
     p_build.add_argument("--no-auto-login", action="store_true", default=False, help="Disable automatic login")
+    p_build.add_argument("--boot-menu-timeout", type=_non_negative_int, default=None, help="DarwinBoot menu timeout in seconds (>= 0)")
+    p_build.add_argument("--boot-menu-theme", choices=["default", "oc-like"], default=None, help="DarwinBoot menu theme")
     p_build.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin for 'package'")
     p_build.add_argument("--partition-gib", type=_positive_int, default=None, help="Target userdata partition size in GiB (>= 1)")
     p_build.add_argument("--compress", action="store_true", default=False, help="Compress userdata-root.img with zstd")
@@ -395,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
                             skip_extract=pkg_skip_extract,
                             skip_setup=pkg_skip_setup,
                             auto_login=pkg_auto_login,
+                            boot_menu_timeout=args.boot_menu_timeout,
+                            boot_menu_theme=args.boot_menu_theme,
                             user_stdin_json=pkg_user_stdin,
                             dry_run=bool(args.dry_run),
                             logger=logger,

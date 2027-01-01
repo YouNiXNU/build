@@ -63,6 +63,7 @@ from uni.legacy_kernel import (  # noqa: E402
 )
 from uni.legacy_package import (  # noqa: E402
     _build_package_env,
+    _patch_board_toml_payload_timeout,
     _prepare_uefi_clang_bin,
     _strip_firmware_submodules_in_board_toml,
     extract_secret_variants,
@@ -4107,6 +4108,335 @@ manifest_header_rel = "scripts/policies/os_v2/OS/manifest.header.bin"
             shutil.rmtree(ext_dev / "scripts" / "policies", ignore_errors=True)
             shutil.rmtree(shared_ipsw, ignore_errors=True)
             shutil.rmtree(fake_bin, ignore_errors=True)
+
+    def test_32_package_boot_menu_timeout_and_theme(self) -> None:
+        import tomllib
+
+        # 1. Direct helper test: patches both [payload] (missing timeout) and [os_overrides.<p>.payload] (existing timeout)
+        sample_board = (
+            'schema_version = 2\n'
+            '[board]\nname = "beta"\nos_profile = "os_v2"\n'
+            '[payload]\nsize_mib = 208\n'
+            '["os_overrides"."os_v2"."payload"]\n'
+            '"timeout" = 1\n'
+            '"size_mib" = 256\n'
+        )
+        patched = _patch_board_toml_payload_timeout(sample_board, 10)
+        parsed = tomllib.loads(patched)
+        self.assertEqual(parsed["payload"]["timeout"], 10)
+        self.assertEqual(parsed["os_overrides"]["os_v2"]["payload"]["timeout"], 10)
+        self.assertEqual(parsed["os_overrides"]["os_v2"]["payload"]["size_mib"], 256)
+        with self.assertRaises(SchemaError):
+            _patch_board_toml_payload_timeout(sample_board, -1)
+
+        # 2. Schema validation rejects negative/bool timeout and invalid theme
+        b_toml = self.top / "device" / "acme" / "beta" / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+        try:
+            for bad_pkg in (
+                "[package]\nboot_menu_timeout = -1\n",
+                "[package]\nboot_menu_timeout = true\n",
+                '[package]\nboot_menu_theme = "fancy"\n',
+            ):
+                b_toml.write_text(
+                    'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n' + bad_pkg,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SchemaError, msg=f"Should reject {bad_pkg}"):
+                    resolve_target(self.top, "uni_beta-os_v2-reference")
+
+            # 3. End-to-end staging + forwarding via m package (source board.toml remains untouched!)
+            self._setup_mock_legacy_fixture()
+            ext_up = self.top / "external" / "upstream"
+            ext_dev = self.top / "external" / "dev_overlay"
+            src_board_path = ext_dev / "board.toml"
+            src_board_path.write_text(
+                sample_board + '[kernel]\ndefconfig = "beta_defconfig"\n',
+                encoding="utf-8",
+            )
+            capture_json = self.top / "out" / "boot_menu_capture.json"
+            capture_json.parent.mkdir(parents=True, exist_ok=True)
+            (ext_up / "unixnu").write_text(
+                f"""#!/usr/bin/env python3
+import json, os, pathlib, sys, tomllib
+
+args = sys.argv[1:]
+dev_dir = pathlib.Path(args[args.index("-D") + 1])
+out_root = pathlib.Path(args[args.index("--out") + 1])
+if "payload" in args:
+    bdata = tomllib.loads((dev_dir / "board.toml").read_text(encoding="utf-8"))
+    rec = {{
+        "env_theme": os.environ.get("UNIXNU_BOOT_MENU_THEME"),
+        "cli_theme": args[args.index("--boot-menu-theme") + 1] if "--boot-menu-theme" in args else None,
+        "payload_timeout": bdata.get("payload", {{}}).get("timeout"),
+        "override_timeout": bdata.get("os_overrides", {{}}).get("os_v2", {{}}).get("payload", {{}}).get("timeout"),
+    }}
+    pathlib.Path({str(capture_json)!r}).write_text(json.dumps(rec) + "\\n", encoding="utf-8")
+    pdir = out_root / "beta" / "os_v2" / "beta" / "payload"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "payload.img").write_bytes(b"PAYLOAD")
+elif "bootimg" in args:
+    out_p = pathlib.Path(args[args.index("-o") + 1])
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(b"BOOTIMG")
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            (ext_up / "unixnu").chmod(0o755)
+
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+device_dir_rel = "external/dev_overlay"
+raw_kernel_output = "build/obj/mach"
+[package]
+tool_entry = "build/bin/uni-legacy-package"
+legacy_root = "external/upstream"
+device_dir_rel = "external/dev_overlay"
+os_arg = "os_v2"
+os_profile_rel = "profiles/os/os_v2/profile.toml"
+default_ram = "8gb"
+allowed_ram_targets = ["8gb"]
+skip_extract = true
+boot_menu_timeout = 10
+boot_menu_theme = "oc-like"
+""",
+                encoding="utf-8",
+            )
+            r_beta = resolve_target(self.top, "uni_beta-os_v2-reference")
+            kobj = r_beta.out_dir_abs / "kernel" / "obj"
+            kobj.mkdir(parents=True, exist_ok=True)
+            (kobj / "kernel.macho").write_bytes(b"MACHO")
+            (kobj / "kernel.json").write_text(
+                json.dumps({"candidate_sha256": hashlib.sha256(b"MACHO").hexdigest()}) + "\n",
+                encoding="utf-8",
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_ok = cli_main(
+                    [
+                        "--top", str(self.top), "--no-color", "-q",
+                        "build", "--target", "uni_beta-os_v2-reference",
+                        "package",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            cap = json.loads(capture_json.read_text(encoding="utf-8"))
+            self.assertEqual(cap["env_theme"], "oc-like")
+            self.assertEqual(cap["cli_theme"], "oc-like")
+            self.assertEqual(cap["payload_timeout"], 10)
+            self.assertEqual(cap["override_timeout"], 10)
+            # Source external/dev_overlay/board.toml must remain untouched!
+            orig_parsed = tomllib.loads(src_board_path.read_text(encoding="utf-8"))
+            self.assertEqual(orig_parsed["os_overrides"]["os_v2"]["payload"]["timeout"], 1)
+
+            # CLI overrides work and invalid CLI values fail cleanly
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_ov = cli_main(
+                    [
+                        "--top", str(self.top), "--no-color", "-q",
+                        "build", "--target", "uni_beta-os_v2-reference",
+                        "--boot-menu-timeout", "7", "--boot-menu-theme", "default",
+                        "package",
+                    ]
+                )
+            self.assertEqual(rc_ov, 0)
+            cap_ov = json.loads(capture_json.read_text(encoding="utf-8"))
+            self.assertEqual(cap_ov["env_theme"], "default")
+            self.assertEqual(cap_ov["cli_theme"], "default")
+            self.assertEqual(cap_ov["payload_timeout"], 7)
+            self.assertEqual(cap_ov["override_timeout"], 7)
+
+            pkg_bin = str(self.top / "build" / "bin" / "uni-legacy-package")
+            for bad_cli in (["--boot-menu-timeout", "-1"], ["--boot-menu-timeout", "+5"]):
+                p_bad = subprocess.run(
+                    [sys.executable, "-B", pkg_bin, *bad_cli],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, msg=f"Should reject {bad_cli}")
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            (self.top / "external" / "upstream" / "unixnu").unlink(missing_ok=True)
+            (self.top / "external" / "dev_overlay" / "board.toml").unlink(missing_ok=True)
+            (self.top / "out" / "boot_menu_capture.json").unlink(missing_ok=True)
+
+    def test_33_legacy_adapter_driver_patches_cow_isolation_and_invalidation(self) -> None:
+        self._setup_mock_legacy_fixture()
+        drv_src = self.top / "external" / "drivers" / "CoreDrv" / "CoreDrv.cpp"
+        orig_drv_text = "// drv\nstatic const char *part = \"old\";\n"
+        drv_src.write_text(orig_drv_text, encoding="utf-8")
+
+        dev_dir = self.top / "device" / "acme" / "beta"
+        pdir = dev_dir / "patches" / "coredrv"
+        pdir.mkdir(parents=True, exist_ok=True)
+        patch_v1 = pdir / "0001-tweak.patch"
+        patch_v1.write_text(
+            "--- a/CoreDrv.cpp\n"
+            "+++ b/CoreDrv.cpp\n"
+            "@@ -1,2 +1,2 @@\n"
+            " // drv\n"
+            '-static const char *part = "old";\n'
+            '+static const char *part = "patched_v1";\n',
+            encoding="utf-8",
+        )
+
+        b_toml = dev_dir / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+        try:
+            # 1. Escaping patch path rejected by schema
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+raw_kernel_output = "build/xnu/mach.unstripped"
+[kernel.legacy_adapter.driver_patches]
+"drivers/CoreDrv" = ["../escape.patch"]
+""",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SchemaError):
+                resolve_target(self.top, "uni_beta-os_v2-reference")
+
+            # 2. Non-CoW target (missing from cow_dir_entries) fails cleanly
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+raw_kernel_output = "build/xnu/mach.unstripped"
+prelink_enabled = false
+[kernel.legacy_adapter.symlink_dir_contents]
+drivers = ["external/drivers"]
+[kernel.legacy_adapter.driver_patches]
+"drivers/CoreDrv" = ["patches/coredrv/0001-tweak.patch"]
+""",
+                encoding="utf-8",
+            )
+            r_nocow = resolve_target(self.top, "uni_beta-os_v2-reference")
+            run_kernel_prep(r_nocow)
+            eff_nocow = self.top / run_nothing(r_nocow)["effective_config"]
+            with self.assertRaises(BuildExecutionError) as cm_nocow:
+                run_legacy_adapter(
+                    top=self.top,
+                    effective_config_path=eff_nocow,
+                    kernel_src=r_nocow.out_dir_abs / "kernel" / "src",
+                    kernel_obj=r_nocow.out_dir_abs / "kernel" / "obj",
+                    kernel_logs=r_nocow.out_dir_abs / "kernel" / "logs",
+                    dry_run=True,
+                    no_color=True,
+                    quiet=True,
+                )
+            self.assertIn("cow_dir_entries", str(cm_nocow.exception))
+            self.assertEqual(drv_src.read_text(encoding="utf-8"), orig_drv_text)
+
+            # 3. Valid CoW target applies patch v1 cleanly, leaves source untouched, and records fingerprint
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+cow_dir_entries = ["external/drivers/CoreDrv"]
+raw_kernel_output = "build/xnu/mach.unstripped"
+prelink_enabled = false
+[kernel.legacy_adapter.symlink_dir_contents]
+drivers = ["external/drivers"]
+[kernel.legacy_adapter.driver_patches]
+"drivers/CoreDrv" = ["patches/coredrv/0001-tweak.patch"]
+""",
+                encoding="utf-8",
+            )
+            r_ok = resolve_target(self.top, "uni_beta-os_v2-reference")
+            run_kernel_prep(r_ok)
+            eff_ok = self.top / run_nothing(r_ok)["effective_config"]
+            res_v1 = run_legacy_adapter(
+                top=self.top,
+                effective_config_path=eff_ok,
+                kernel_src=r_ok.out_dir_abs / "kernel" / "src",
+                kernel_obj=r_ok.out_dir_abs / "kernel" / "obj",
+                kernel_logs=r_ok.out_dir_abs / "kernel" / "logs",
+                dry_run=True,
+                no_color=True,
+                quiet=True,
+            )
+            cow_cpp = r_ok.out_dir_abs / "kernel" / "legacy-tree" / "drivers" / "CoreDrv" / "CoreDrv.cpp"
+            self.assertTrue(cow_cpp.is_file() and not cow_cpp.parent.is_symlink())
+            self.assertIn('patched_v1', cow_cpp.read_text(encoding="utf-8"))
+            self.assertEqual(drv_src.read_text(encoding="utf-8"), orig_drv_text)
+            fp_v1 = res_v1["legacy_build_fingerprint"]
+
+            # 4. Modifying patch invalidates CoW stamp + build fingerprint and re-stages fresh patched_v2
+            patch_v1.write_text(
+                "--- a/CoreDrv.cpp\n"
+                "+++ b/CoreDrv.cpp\n"
+                "@@ -1,2 +1,2 @@\n"
+                " // drv\n"
+                '-static const char *part = "old";\n'
+                '+static const char *part = "patched_v2";\n',
+                encoding="utf-8",
+            )
+            res_v2 = run_legacy_adapter(
+                top=self.top,
+                effective_config_path=eff_ok,
+                kernel_src=r_ok.out_dir_abs / "kernel" / "src",
+                kernel_obj=r_ok.out_dir_abs / "kernel" / "obj",
+                kernel_logs=r_ok.out_dir_abs / "kernel" / "logs",
+                dry_run=True,
+                no_color=True,
+                quiet=True,
+            )
+            self.assertIn('patched_v2', cow_cpp.read_text(encoding="utf-8"))
+            self.assertNotEqual(res_v2["legacy_build_fingerprint"], fp_v1)
+            self.assertEqual(drv_src.read_text(encoding="utf-8"), orig_drv_text)
+
+            # 5. Broken patch hunk fails cleanly and does not leave a corrupt CoW copy behind
+            patch_v1.write_text(
+                "--- a/CoreDrv.cpp\n"
+                "+++ b/CoreDrv.cpp\n"
+                "@@ -1,2 +1,2 @@\n"
+                " // drv\n"
+                '-static const char *part = "nonexistent";\n'
+                '+static const char *part = "broken";\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(BuildExecutionError):
+                run_legacy_adapter(
+                    top=self.top,
+                    effective_config_path=eff_ok,
+                    kernel_src=r_ok.out_dir_abs / "kernel" / "src",
+                    kernel_obj=r_ok.out_dir_abs / "kernel" / "obj",
+                    kernel_logs=r_ok.out_dir_abs / "kernel" / "logs",
+                    dry_run=True,
+                    no_color=True,
+                    quiet=True,
+                )
+            self.assertFalse(cow_cpp.parent.exists())
+            self.assertEqual(drv_src.read_text(encoding="utf-8"), orig_drv_text)
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            shutil.rmtree(dev_dir / "patches" / "coredrv", ignore_errors=True)
+            drv_src.write_text("// drv\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

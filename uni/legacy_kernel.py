@@ -35,6 +35,7 @@ from .git_info import (
 )
 from .log import Logger, extract_failure_block
 from .patches import (
+    _apply_patch_file,
     compute_source_tree_digest,
     copy_cow_tree,
     copy_isolated_tree,
@@ -492,6 +493,60 @@ def _run_subprocess_pg(
             ) from exc
 
 
+def _resolve_driver_patches(
+    *,
+    top: Path,
+    driver_patches: dict[str, list[str]],
+    search_bases: list[Path],
+) -> dict[str, list[tuple[str, Path, str]]]:
+    """Resolve declared driver_patches entries to validated workspace files + SHA-256 digests."""
+    resolved: dict[str, list[tuple[str, Path, str]]] = {}
+    for dest_rel, patch_rels in sorted((driver_patches or {}).items()):
+        if not patch_rels:
+            continue
+        entries: list[tuple[str, Path, str]] = []
+        for idx, patch_rel in enumerate(patch_rels):
+            label = f"legacy_adapter.driver_patches.{dest_rel}[{idx}]"
+            found: Path | None = None
+            for base in search_bases:
+                cand = base / patch_rel
+                if cand.exists() or cand.is_symlink():
+                    found = ensure_within_workspace(cand, top, label)
+                    break
+            if found is None or not found.is_file():
+                raise BuildExecutionError(
+                    f"Declared driver patch '{patch_rel}' for '{dest_rel}' not found"
+                )
+            entries.append((rel_posix(found, top), found, sha256_file(found)))
+        resolved[dest_rel] = entries
+    return resolved
+
+
+def _apply_driver_patches_to_cow_dir(
+    target_dir: Path,
+    patches: list[tuple[str, Path, str]],
+    dest_rel: str,
+) -> None:
+    """Apply ordered unified patches to a disposable CoW directory using isolated non-git git apply."""
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        raise BuildExecutionError(
+            f"driver_patches target '{dest_rel}' must be a disposable CoW directory (not a symlink)"
+        )
+    if (target_dir / ".git").exists() or (target_dir / ".git").is_symlink():
+        raise BuildExecutionError(
+            f"Refusing to apply driver_patches into a directory containing .git: '{dest_rel}'"
+        )
+    with tempfile.TemporaryDirectory(prefix="uni-drv-patch-") as empty_home:
+        empty_home_p = Path(empty_home)
+        for patch_ws_rel, patch_abs, _ in patches:
+            rc, err = _apply_patch_file(target_dir, patch_abs, empty_home_p)
+            if rc != 0:
+                raise BuildExecutionError(
+                    f"Failed to apply driver patch '{patch_ws_rel}' to CoW '{dest_rel}' "
+                    f"(exit {rc}): {err}"
+                )
+
+
 def _populate_symlink_dir_contents(
     *,
     root_dir: Path,
@@ -501,9 +556,11 @@ def _populate_symlink_dir_contents(
     cow_entries: set[str] | None = None,
     cow_stamps_path: Path | None = None,
     shared_cow_root: Path | None = None,
+    driver_patches_resolved: dict[str, list[tuple[str, Path, str]]] | None = None,
 ) -> tuple[int, list[str]]:
     """Create real dirs under root_dir and symlink (or CoW-clone) validated workspace children."""
     cow_set = cow_entries or set()
+    dp_map = driver_patches_resolved or {}
     cow_stamps: dict[str, Any] = {}
     if cow_stamps_path is not None and cow_stamps_path.is_file():
         try:
@@ -560,10 +617,22 @@ def _populate_symlink_dir_contents(
                             continue
                     src_fp = compute_worktree_content_fingerprint(child)
                     stamp_key = f"{dest_rel}/{child.name}"
+                    entry_patches = dp_map.get(stamp_key, [])
+                    if entry_patches:
+                        stamp_payload = json.dumps(
+                            {
+                                "src": src_fp,
+                                "patches": [[rel_p, sha_p] for rel_p, _, sha_p in entry_patches],
+                            },
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        expected_stamp = hashlib.sha256(stamp_payload).hexdigest()
+                    else:
+                        expected_stamp = src_fp
                     if (
                         dest_entry.is_dir()
                         and not dest_entry.is_symlink()
-                        and cow_stamps.get(stamp_key) == src_fp
+                        and cow_stamps.get(stamp_key) == expected_stamp
                     ):
                         validate_tree_symlinks_within_workspace(
                             dest_entry, top, f"legacy_adapter.cow_dir_entries:{stamp_key}"
@@ -576,7 +645,16 @@ def _populate_symlink_dir_contents(
                         workspace_top=top,
                         label=f"legacy_adapter.cow_dir_entries:{child_rel_ws}",
                     )
-                    updated_stamps[stamp_key] = src_fp
+                    if entry_patches:
+                        try:
+                            _apply_driver_patches_to_cow_dir(dest_entry, entry_patches, stamp_key)
+                        except BaseException:
+                            shutil.rmtree(dest_entry, ignore_errors=True)
+                            updated_stamps.pop(stamp_key, None)
+                            if cow_stamps_path is not None:
+                                write_json_clean(cow_stamps_path, updated_stamps, top)
+                            raise
+                    updated_stamps[stamp_key] = expected_stamp
                     cow_cloned.append(stamp_key)
                     continue
 
@@ -590,6 +668,15 @@ def _populate_symlink_dir_contents(
         for existing in list(dest_dir.iterdir()):
             if existing.is_dir() and not existing.is_symlink() and existing.name not in desired_cow_names:
                 shutil.rmtree(existing)
+
+    if shared_cow_root is None and dp_map:
+        cow_cloned_set = set(cow_cloned)
+        unmatched = [k for k in sorted(dp_map.keys()) if k not in cow_cloned_set]
+        if unmatched:
+            raise BuildExecutionError(
+                "driver_patches target(s) must be listed in cow_dir_entries and staged as CoW directories: "
+                + ", ".join(unmatched)
+            )
 
     if cow_stamps_path is not None and (updated_stamps != cow_stamps or cow_cloned):
         write_json_clean(cow_stamps_path, updated_stamps, top)
@@ -751,6 +838,7 @@ def _assemble_legacy_tree(
     kernel_src: Path,
     adapter_cfg: dict[str, Any],
     empty_patches_path: Path,
+    patch_search_bases: list[Path] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Assemble isolated legacy-tree/ strictly under out/.../kernel/legacy-tree/."""
     if legacy_tree.is_symlink():
@@ -771,7 +859,12 @@ def _assemble_legacy_tree(
         if not cow_abs.is_dir():
             raise BuildExecutionError(f"legacy_adapter.cow_dir_entries directory missing: '{cow_rel}'")
 
-    # 1. symlink_dir_contents (with targeted CoW cloning for cow_dir_entries)
+    # 1. symlink_dir_contents (with targeted CoW cloning for cow_dir_entries + optional driver_patches)
+    resolved_driver_patches = _resolve_driver_patches(
+        top=top,
+        driver_patches=adapter_cfg.get("driver_patches") or {},
+        search_bases=patch_search_bases or [top],
+    )
     dir_links_created, cow_cloned = _populate_symlink_dir_contents(
         root_dir=legacy_tree,
         top=top,
@@ -779,6 +872,7 @@ def _assemble_legacy_tree(
         field_name="symlink_dir_contents",
         cow_entries=cow_entries,
         cow_stamps_path=legacy_tree / ".cache" / ".cow-stamps.json",
+        driver_patches_resolved=resolved_driver_patches,
     )
 
     # 2. symlink_maps: exact path symlinks inside legacy-tree
@@ -910,10 +1004,19 @@ def _assemble_legacy_tree(
     # 7. Create shim-bin/brew and shim-bin/python3
     _write_shims(legacy_tree / ".cache" / "shim-bin", sys.executable)
 
+    driver_patches_summary = [
+        {
+            "dest": dest_k,
+            "patches": [{"path": r, "sha256": s} for r, _, s in plist],
+        }
+        for dest_k, plist in sorted(resolved_driver_patches.items())
+    ]
+
     return (
         {
             "dir_links_created": dir_links_created,
             "cow_cloned": cow_cloned,
+            "driver_patches": driver_patches_summary,
             "map_links_created": map_links_created,
             "alias_links_created": alias_links_created,
             "scripts_copied": scripts_copied,
@@ -1455,6 +1558,7 @@ def _compute_legacy_build_fingerprint(
     active_page_size: int,
     extra_cflags: list[str],
     make_args: list[str],
+    driver_patches: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "schema_version": 1,
@@ -1471,6 +1575,7 @@ def _compute_legacy_build_fingerprint(
         "active_page_size": active_page_size,
         "extra_cflags": list(extra_cflags),
         "make_args": list(make_args),
+        "driver_patches": list(driver_patches or []),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return {
@@ -1533,12 +1638,25 @@ def run_legacy_adapter(
     if empty_patches_path.is_symlink():
         raise BuildExecutionError("Refusing to write to symlinked empty-patches.list")
 
+    patch_search_bases: list[Path] = []
+    prod_dev_rel = (eff.get("device") or {}).get("device_dir")
+    if prod_dev_rel:
+        patch_search_bases.append(ensure_within_workspace(top / prod_dev_rel, top, "device.device_dir"))
+    if adapter_cfg.get("device_dir_rel"):
+        la_dev_abs = ensure_within_workspace(
+            top / adapter_cfg["device_dir_rel"], top, "kernel.legacy_adapter.device_dir_rel"
+        )
+        if la_dev_abs not in patch_search_bases:
+            patch_search_bases.append(la_dev_abs)
+    patch_search_bases.append(top)
+
     assembly, xnu_work_refreshed = _assemble_legacy_tree(
         top=top,
         legacy_tree=legacy_tree,
         kernel_src=kernel_src_abs,
         adapter_cfg=adapter_cfg,
         empty_patches_path=empty_patches_path,
+        patch_search_bases=patch_search_bases,
     )
     catalog = _load_components_catalog(legacy_tree)
     cow_entries = set(adapter_cfg.get("cow_dir_entries") or [])
@@ -1617,6 +1735,7 @@ def run_legacy_adapter(
         active_page_size=active_page_size,
         extra_cflags=list(kcfg.get("extra_cflags") or []),
         make_args=list(kcfg.get("make_args") or []),
+        driver_patches=assembly.get("driver_patches") or [],
     )
     fp_path = legacy_tree / ".cache" / ".legacy-build-fingerprint.json"
     prev_fp_sha: str | None = None

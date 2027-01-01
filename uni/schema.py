@@ -367,6 +367,7 @@ def _validate_legacy_adapter(tbl: Any, source_label: str, prefix: str) -> dict[s
             "symlink_dir_contents",
             "device_symlink_dir_contents",
             "cow_dir_entries",
+            "driver_patches",
             "symlink_maps",
             "xnu_work_rel",
             "device_dir_rel",
@@ -405,7 +406,7 @@ def _validate_legacy_adapter(tbl: Any, source_label: str, prefix: str) -> dict[s
         out["cow_dir_entries"] = _expect_str_list(
             tbl["cow_dir_entries"], source_label, f"{prefix}.cow_dir_entries", rel_paths=True
         )
-    for map_key in ("symlink_dir_contents", "device_symlink_dir_contents"):
+    for map_key in ("symlink_dir_contents", "device_symlink_dir_contents", "driver_patches"):
         if map_key in tbl:
             raw_sdc = tbl[map_key]
             if not isinstance(raw_sdc, dict):
@@ -831,6 +832,8 @@ def _validate_package(tbl: Any, source_label: str, prefix: str) -> dict[str, Any
             "firmware_packages",
             "runtime",
             "install",
+            "boot_menu_timeout",
+            "boot_menu_theme",
             "extra_env",
             "required_tools",
         },
@@ -871,6 +874,20 @@ def _validate_package(tbl: Any, source_label: str, prefix: str) -> dict[str, Any
         if gb not in ("native", "m2v"):
             raise SchemaError(f"{source_label}: '{prefix}.gpu_backend' must be 'native' or 'm2v'")
         out["gpu_backend"] = gb
+
+    if "boot_menu_timeout" in tbl:
+        bmt = _expect_int(tbl["boot_menu_timeout"], source_label, f"{prefix}.boot_menu_timeout")
+        if bmt < 0:
+            raise SchemaError(f"{source_label}: '{prefix}.boot_menu_timeout' must be >= 0")
+        out["boot_menu_timeout"] = bmt
+
+    if "boot_menu_theme" in tbl:
+        btheme = _expect_str(tbl["boot_menu_theme"], source_label, f"{prefix}.boot_menu_theme").lower()
+        if btheme not in ("default", "oc-like"):
+            raise SchemaError(
+                f"{source_label}: '{prefix}.boot_menu_theme' must be 'default' or 'oc-like'"
+            )
+        out["boot_menu_theme"] = btheme
 
     if "default_ram" in tbl:
         dr = _expect_str(tbl["default_ram"], source_label, f"{prefix}.default_ram").lower()

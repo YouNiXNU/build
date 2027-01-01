@@ -57,6 +57,8 @@ m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] <nothing
 | `--skip-extract` / `--no-skip-extract` | Toggle proprietary firmware extraction during `m package`. |
 | `--skip-setup` / `--no-skip-setup` | Toggle marking Setup Assistant done in the Data seed. |
 | `--auto-login` / `--no-auto-login` | Toggle automatic login for `--user-stdin` accounts. |
+| `--boot-menu-timeout <SEC>` | Override DarwinBoot menu timeout in seconds (`>= 0`; defaults to `package.boot_menu_timeout`). |
+| `--boot-menu-theme <default\|oc-like>`, `UNIXNU_BOOT_MENU_THEME` | Select DarwinBoot menu theme (defaults to `package.boot_menu_theme`). |
 | `--user-stdin` | Read `{"name", "password", "real_name"?}` JSON from `stdin` for `--init-data`. Never placed in `argv`, env, logs, manifests, or temp files. Prime `sudo` separately (`sudo -S -p '' -v`) before piping JSON. |
 | `--dry-run`, `UNI_LEGACY_PACKAGE_DRY_RUN=1` | Plan and validate `m package` offline without `sudo` or source mutation, writing `out/.../package/logs/package-plan.json`. |
 
@@ -222,6 +224,7 @@ When `kernel.build_entry = "build/bin/uni-legacy-kernel"`, the adapter reads `[k
 | `symlink_dir_contents` | table | Maps `<legacy_dir>` to workspace source dirs whose children are symlinked into a real directory inside `legacy-tree/`. |
 | `device_symlink_dir_contents` | table | Optional overlay map staging `out/.../kernel/legacy-device/` as `UNIXNU_DEVICE`. |
 | `cow_dir_entries` | list of rel path | Workspace directories CoW-cloned into `legacy-tree/` excluding `.git` entries (stamped by worktree fingerprint and shared into `legacy-device/`) so writable build outputs never dirty source repositories or `.repo` metadata. |
+| `driver_patches` | table | Optional map `<dest_rel_in_legacy_tree> = ["<patch_rel>", ...]` applied in order to the disposable CoW copy inside `legacy-tree/` via isolated non-git `git apply` (requires `<dest_rel>` to be in `cow_dir_entries`; included in CoW stamps and `.legacy-build-fingerprint.json`). |
 | `symlink_maps` | table | Maps `<legacy_rel_dest>` to `<workspace_rel_src>` symlinks inside `legacy-tree/`. |
 | `xnu_work_rel` | rel path | Optional XNU work path inside `legacy-tree/` (default `.cache/xnu-work`). |
 | `device_dir_rel` | rel path | Optional workspace path used as `UNIXNU_DEVICE` base. |
@@ -266,6 +269,7 @@ When `kernel.build_entry = "build/bin/uni-legacy-kernel"`, the adapter reads `[k
 | `volume`, `size_mib`, `max_image_bytes`, `ramdisk_max_bytes`, `ramdisk_compression`, `embed_ramdisk_in_kernel`, `header_version` | scalar | Declarative payload FAT and boot image parameters. |
 | `uefi_dsc`, `uefi_config`, `uefi_fd_template`, `uefi_target`, `uefi_defines`, `firmware_preflight`, `firmware_patches`, `firmware_packages` | scalar / list / table | Declarative UEFI firmware build and preflight specification. |
 | `runtime`, `install`, `extra_env`, `required_tools` | table / list | Declarative runtime/install metadata, non-secret env vars, and host tool prerequisites. |
+| `boot_menu_timeout`, `boot_menu_theme` | int (`>= 0`) / string | Optional DarwinBoot menu timeout (patched into staged `legacy-device/board.toml`) and theme (`default` or `oc-like`, forwarded via `UNIXNU_BOOT_MENU_THEME` / `--boot-menu-theme`). |
 
 - **Disk-budget order**: `firmware_preflight` executes before `ipsw fetch OS` and `data-seed` so large vendor archives are extracted and deleted before decrypting the OS disk image. `package/unixnu-out/ipsw` symlinks to shared `out/ipsw/`.
 - **Account and `sudo` discipline**: `--user-stdin` validates `{"name", "password", "real_name"?}` JSON in memory and pipes it strictly to `stdin` of `data_seed_tool` after verifying `sudo -n true` (or root). Passwords never appear in `argv`, environment variables, logs, manifests, or temp files.

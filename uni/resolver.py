@@ -452,7 +452,7 @@ def _merge_legacy_adapter(base: dict[str, Any], overlay: dict[str, Any]) -> dict
             cur = dict(merged.get(k) or {})
             cur.update(v)
             merged[k] = cur
-        elif k in ("symlink_dir_contents", "device_symlink_dir_contents") and isinstance(v, dict):
+        elif k in ("symlink_dir_contents", "device_symlink_dir_contents", "driver_patches") and isinstance(v, dict):
             cur = {
                 dk: list(dv) if isinstance(dv, list) else dv
                 for dk, dv in (merged.get(k) or {}).items()
@@ -1140,6 +1140,20 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         la_rel_paths.extend(legacy_adapter.get("script_overlays", []))
         la_rel_paths.extend(legacy_adapter.get("cow_dir_entries", []))
         la_rel_paths.extend((legacy_adapter.get("symlink_maps") or {}).values())
+        for dest_k, patch_rels in (legacy_adapter.get("driver_patches") or {}).items():
+            for p_rel in patch_rels:
+                found_dp = _resolve_existing_path(
+                    top, device.device_dir, p_rel, f"kernel.legacy_adapter.driver_patches.{dest_k}:{p_rel}"
+                )
+                if found_dp is not None:
+                    participating_paths.append(rel_posix(found_dp, top))
+                elif legacy_adapter.get("device_dir_rel"):
+                    cand_dp = top / legacy_adapter["device_dir_rel"] / p_rel
+                    if cand_dp.exists():
+                        resolved_dp = ensure_within_workspace(
+                            cand_dp, top, f"kernel.legacy_adapter.driver_patches.{dest_k}:{p_rel}"
+                        )
+                        participating_paths.append(rel_posix(resolved_dp, top))
         for rel_p in la_rel_paths:
             cand = top / rel_p
             if cand.exists():

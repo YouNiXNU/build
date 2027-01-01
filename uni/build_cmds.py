@@ -861,6 +861,8 @@ def run_package(
     skip_extract: bool | None = None,
     skip_setup: bool | None = None,
     auto_login: bool | None = None,
+    boot_menu_timeout: int | None = None,
+    boot_menu_theme: str | None = None,
     user_stdin_json: str | None = None,
     dry_run: bool = False,
     logger: Logger | None = None,
@@ -985,6 +987,10 @@ def run_package(
             cmd.append("--auto-login")
         elif auto_login is False:
             cmd.append("--no-auto-login")
+        if boot_menu_timeout is not None:
+            cmd.extend(["--boot-menu-timeout", str(boot_menu_timeout)])
+        if boot_menu_theme:
+            cmd.extend(["--boot-menu-theme", str(boot_menu_theme)])
         if user_stdin_json is not None:
             cmd.append("--user-stdin")
         if logger is not None and not logger.out_color:

@@ -49,6 +49,7 @@ from .legacy_kernel import (
     _ensure_tree_input_within_workspace,
     _ensure_within_dir,
     _populate_symlink_dir_contents,
+    _resolve_driver_patches,
     _run_logged_step,
     _safe_shlex_split,
     _safe_symlink,
@@ -365,6 +366,89 @@ def _strip_firmware_submodules_in_board_toml(text: str) -> str:
     return "".join(out)
 
 
+def _parse_toml_section_parts(line: str) -> list[str] | None:
+    """Return dotted section path parts for a TOML [section] header line, or None."""
+    stripped = line.strip()
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    header = stripped.split("#", 1)[0].strip()
+    if not (header.startswith("[") and header.endswith("]")):
+        return None
+    body = header[1:-1].strip()
+    if not body:
+        return None
+    parts: list[str] = []
+    cur: list[str] = []
+    in_quote: str | None = None
+    for ch in body:
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            else:
+                cur.append(ch)
+        elif ch in ('"', "'"):
+            in_quote = ch
+        elif ch == ".":
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
+def _patch_board_toml_payload_timeout(text: str, timeout_s: int) -> str:
+    """Patch timeout inside [payload] and [os_overrides.<profile>.payload] of staged board.toml."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < 0:
+        raise SchemaError(f"Invalid boot_menu_timeout '{timeout_s}': must be an integer >= 0")
+
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    in_target_payload = False
+    replaced_in_section = False
+    saw_any_payload_section = False
+
+    def _is_payload_section(parts: list[str] | None) -> bool:
+        if not parts:
+            return False
+        return parts == ["payload"] or (
+            len(parts) == 3 and parts[0] == "os_overrides" and parts[2] == "payload"
+        )
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            if in_target_payload and not replaced_in_section:
+                out.append(f'"timeout" = {timeout_s}\n')
+            parts = _parse_toml_section_parts(line)
+            in_target_payload = _is_payload_section(parts)
+            replaced_in_section = False
+            if in_target_payload:
+                saw_any_payload_section = True
+            out.append(line)
+            continue
+        if in_target_payload and re.match(r'^\s*"?timeout"?\s*=', line):
+            out.append(f'"timeout" = {timeout_s}\n')
+            replaced_in_section = True
+            continue
+        out.append(line)
+
+    if in_target_payload and not replaced_in_section:
+        out.append(f'"timeout" = {timeout_s}\n')
+    if not saw_any_payload_section:
+        if out and not out[-1].endswith("\n"):
+            out[-1] = out[-1] + "\n"
+        out.append(f'\n[payload]\n"timeout" = {timeout_s}\n')
+
+    patched = "".join(out)
+    import tomllib
+    try:
+        tomllib.loads(patched)
+    except tomllib.TOMLDecodeError as exc:
+        raise BuildExecutionError(f"Failed to patch staged board.toml timeout cleanly: {exc}") from exc
+    return patched
+
+
 def _stage_cow_tree_with_submodules(
     *,
     top: Path,
@@ -451,6 +535,7 @@ def _assemble_package_legacy_tree(
     firmware_cache: Path,
     adapter_cfg: dict[str, Any],
     pkg_cfg: dict[str, Any],
+    patch_search_bases: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Assemble isolated legacy-tree/ under out/.../package/legacy-tree/ (spotless external/*)."""
     _refuse_symlink(legacy_tree, "package.legacy-tree")
@@ -475,7 +560,12 @@ def _assemble_package_legacy_tree(
             raise BuildExecutionError(f"Package CoW directory missing: '{cow_rel}'")
         validate_tree_symlinks_within_workspace(cow_abs, top, f"package.cow_dirs:{cow_rel}")
 
-    # Populate symlink_dir_contents with CoW for all cow_entries
+    # Populate symlink_dir_contents with CoW for all cow_entries (and apply any declared driver_patches)
+    resolved_driver_patches = _resolve_driver_patches(
+        top=top,
+        driver_patches=adapter_cfg.get("driver_patches") or {},
+        search_bases=patch_search_bases or [top],
+    )
     dir_links, cow_cloned = _populate_symlink_dir_contents(
         root_dir=legacy_tree,
         top=top,
@@ -483,6 +573,7 @@ def _assemble_package_legacy_tree(
         field_name="symlink_dir_contents",
         cow_entries=cow_entries,
         cow_stamps_path=legacy_tree / ".cache" / ".cow-stamps.json",
+        driver_patches_resolved=resolved_driver_patches,
     )
 
     # Also ensure any package.cow_dirs / nativemetal_repo NOT already placed by symlink_dir_contents
@@ -588,6 +679,7 @@ def _assemble_package_legacy_device(
     device_dir_rel: str,
     adapter_cfg: dict[str, Any],
     pkg_cfg: dict[str, Any],
+    boot_menu_timeout: int | None = None,
 ) -> dict[str, Any]:
     """Assemble isolated legacy-device/ sharing CoW copies from legacy-tree/ and isolating firmware cache."""
     _refuse_symlink(legacy_device, "package.legacy-device")
@@ -631,12 +723,14 @@ def _assemble_package_legacy_device(
             src_dev_scripts, dst_dev_scripts, top=top, owned_rel_files=dev_owned_scripts
         )
 
-    # Stage writable board.toml with [firmware].submodules neutralized
+    # Stage writable board.toml with [firmware].submodules neutralized and optional payload timeout override
     src_board = src_dev / "board.toml"
     if src_board.is_file():
         patched_board = _strip_firmware_submodules_in_board_toml(
             src_board.read_text(encoding="utf-8")
         )
+        if boot_menu_timeout is not None:
+            patched_board = _patch_board_toml_payload_timeout(patched_board, boot_menu_timeout)
         atomic_write_text(legacy_device / "board.toml", patched_board)
 
     # Isolate .cache/firmware strictly inside package/firmware-cache
@@ -744,6 +838,7 @@ def _build_package_env(
     data_gib: int | None,
     unique_chip_id: str | None,
     skip_extract: bool,
+    boot_menu_theme: str | None = None,
 ) -> dict[str, str]:
     """Build clean subprocess environment for packaging steps (zero leaked secrets)."""
     shim_dir = legacy_tree / ".cache" / "shim-bin"
@@ -803,6 +898,8 @@ def _build_package_env(
         env[gib_var] = str(data_gib)
     if unique_chip_id:
         env["UNIXNU_UNIQUE_CHIP_ID"] = unique_chip_id
+    if boot_menu_theme:
+        env["UNIXNU_BOOT_MENU_THEME"] = boot_menu_theme
     if skip_extract or pkg_cfg.get("allow_missing_firmware"):
         env["UNIXNU_ALLOW_MISSING_FIRMWARE"] = "1"
 
@@ -1172,6 +1269,8 @@ def run_legacy_package_build(
     skip_extract: bool | None = None,
     skip_setup: bool | None = None,
     auto_login: bool | None = None,
+    boot_menu_timeout: int | None = None,
+    boot_menu_theme: str | None = None,
     user_stdin_json: str | None = None,
     logger: Logger | None = None,
 ) -> dict[str, Any]:
@@ -1229,6 +1328,36 @@ def run_legacy_package_build(
     eff_skip_extract = bool(pkg_cfg.get("skip_extract", False)) if skip_extract is None else bool(skip_extract)
     eff_skip_setup = bool(pkg_cfg.get("skip_setup", False)) if skip_setup is None else bool(skip_setup)
     eff_auto_login = bool(pkg_cfg.get("auto_login", False)) if auto_login is None else bool(auto_login)
+
+    # Resolve boot_menu_timeout: CLI > config (non-negative int >= 0)
+    eff_boot_menu_timeout: int | None = None
+    if boot_menu_timeout is not None:
+        if isinstance(boot_menu_timeout, bool) or not isinstance(boot_menu_timeout, int) or boot_menu_timeout < 0:
+            raise SchemaError(
+                f"Invalid --boot-menu-timeout '{boot_menu_timeout}': must be an integer >= 0"
+            )
+        eff_boot_menu_timeout = boot_menu_timeout
+    elif pkg_cfg.get("boot_menu_timeout") is not None:
+        cfg_bmt = pkg_cfg["boot_menu_timeout"]
+        if isinstance(cfg_bmt, bool) or not isinstance(cfg_bmt, int) or cfg_bmt < 0:
+            raise SchemaError(
+                f"Invalid package.boot_menu_timeout '{cfg_bmt}': must be an integer >= 0"
+            )
+        eff_boot_menu_timeout = cfg_bmt
+
+    # Resolve boot_menu_theme: CLI > env > config ('default' | 'oc-like')
+    eff_boot_menu_theme = (
+        boot_menu_theme
+        or os.environ.get("UNIXNU_BOOT_MENU_THEME")
+        or pkg_cfg.get("boot_menu_theme")
+    )
+    if eff_boot_menu_theme is not None:
+        eff_boot_menu_theme = str(eff_boot_menu_theme).strip().lower()
+        if eff_boot_menu_theme not in ("default", "oc-like"):
+            raise SchemaError(
+                f"Invalid --boot-menu-theme '{eff_boot_menu_theme}': must be 'default' or 'oc-like'"
+            )
+
     if user_stdin_json is not None:
         user_stdin_json = validate_user_stdin_json(user_stdin_json)
 
@@ -1299,12 +1428,23 @@ def run_legacy_package_build(
     assembly_dev: dict[str, Any] = {}
     device_dir_rel = pkg_cfg.get("device_dir_rel") or adapter_cfg.get("device_dir_rel") or (eff.get("device") or {}).get("device_dir")
     if not dry_run:
+        patch_search_bases: list[Path] = []
+        prod_dev_rel = (eff.get("device") or {}).get("device_dir")
+        if prod_dev_rel:
+            patch_search_bases.append(ensure_within_workspace(top / prod_dev_rel, top, "device.device_dir"))
+        if device_dir_rel:
+            dev_abs = ensure_within_workspace(top / device_dir_rel, top, "package.device_dir_rel")
+            if dev_abs not in patch_search_bases:
+                patch_search_bases.append(dev_abs)
+        patch_search_bases.append(top)
+
         assembly_tree = _assemble_package_legacy_tree(
             top=top,
             legacy_tree=legacy_tree,
             firmware_cache=firmware_cache,
             adapter_cfg=adapter_cfg,
             pkg_cfg=pkg_cfg,
+            patch_search_bases=patch_search_bases,
         )
         if device_dir_rel:
             assembly_dev = _assemble_package_legacy_device(
@@ -1315,6 +1455,7 @@ def run_legacy_package_build(
                 device_dir_rel=device_dir_rel,
                 adapter_cfg=adapter_cfg,
                 pkg_cfg=pkg_cfg,
+                boot_menu_timeout=eff_boot_menu_timeout,
             )
 
     # Plan ordered steps (STRICT DISK-BUDGET ORDER: firmware_preflight BEFORE OS IPSW / data-seed!)
@@ -1350,6 +1491,8 @@ def run_legacy_package_build(
         "skip_extract": eff_skip_extract,
         "skip_setup": eff_skip_setup,
         "auto_login": eff_auto_login,
+        "boot_menu_timeout": eff_boot_menu_timeout,
+        "boot_menu_theme": eff_boot_menu_theme,
         "user_stdin_provided": user_stdin_json is not None,
         "unique_chip_id_provided": eff_chip_id is not None,
         "jobs": eff_jobs,
@@ -1379,6 +1522,7 @@ def run_legacy_package_build(
         data_gib=eff_data_gib,
         unique_chip_id=eff_chip_id,
         skip_extract=eff_skip_extract,
+        boot_menu_theme=eff_boot_menu_theme,
     )
 
     steps_executed: list[dict[str, Any]] = []
@@ -1487,6 +1631,8 @@ def run_legacy_package_build(
         unixnu_common.extend(["--gpu-backend", eff_gpu_backend])
     if eff_chip_id:
         unixnu_common.extend(["--unique-chip-id", eff_chip_id])
+    if eff_boot_menu_theme:
+        unixnu_common.extend(["--boot-menu-theme", eff_boot_menu_theme])
 
     for kind_flag, sub_name in (
         ("--local-drivers", "drivers"),
@@ -1809,6 +1955,15 @@ def _strict_pos_int_arg(raw: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _strict_non_neg_int_arg(raw: str) -> int:
+    cleaned = raw.strip()
+    if not cleaned.isascii() or not cleaned.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"Invalid integer '{raw}': expected a base-10 non-negative integer >= 0"
+        )
+    return int(cleaned, 10)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="uni-legacy-package",
@@ -1836,6 +1991,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-skip-setup", action="store_true", default=False, help="Do not mark Setup Assistant done")
     parser.add_argument("--auto-login", action="store_true", default=False, help="Configure automatic login for --user-stdin")
     parser.add_argument("--no-auto-login", action="store_true", default=False, help="Disable automatic login")
+    parser.add_argument(
+        "--boot-menu-timeout",
+        type=_strict_non_neg_int_arg,
+        default=None,
+        help="DarwinBoot menu timeout in seconds (>= 0)",
+    )
+    parser.add_argument(
+        "--boot-menu-theme",
+        default=None,
+        help="DarwinBoot menu theme ('default' or 'oc-like')",
+    )
     parser.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin")
     parser.add_argument("--no-color", action="store_true", default=False, help="Disable ANSI color output")
     args = parser.parse_args(argv)
@@ -1899,6 +2065,8 @@ def main(argv: list[str] | None = None) -> int:
             skip_extract=skip_extract,
             skip_setup=skip_setup,
             auto_login=auto_login,
+            boot_menu_timeout=args.boot_menu_timeout,
+            boot_menu_theme=args.boot_menu_theme,
             user_stdin_json=user_stdin_json,
             logger=logger,
         )

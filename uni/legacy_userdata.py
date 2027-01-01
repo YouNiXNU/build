@@ -1011,12 +1011,23 @@ def run_legacy_userdata_build(
         "cow_dirs": merged_cow_dirs,
         "device_symlink_dir_contents": merged_dev_sdc,
     }
+    patch_search_bases: list[Path] = []
+    prod_dev_rel = (eff.get("device") or {}).get("device_dir")
+    if prod_dev_rel:
+        patch_search_bases.append(ensure_within_workspace(top / prod_dev_rel, top, "device.device_dir"))
+    if eff_device_dir_rel:
+        dev_abs = ensure_within_workspace(top / eff_device_dir_rel, top, "userdata.device_dir_rel")
+        if dev_abs not in patch_search_bases:
+            patch_search_bases.append(dev_abs)
+    patch_search_bases.append(top)
+
     _assemble_package_legacy_tree(
         top=top,
         legacy_tree=legacy_tree,
         firmware_cache=firmware_cache,
         adapter_cfg=adapter_cfg,
         pkg_cfg=stage_view,
+        patch_search_bases=patch_search_bases,
     )
     if eff_device_dir_rel:
         _assemble_package_legacy_device(
