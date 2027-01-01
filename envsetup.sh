@@ -252,7 +252,7 @@ lunch() {
 m() {
     _uni_require_target "m" || return 1
     if [ $# -eq 0 ]; then
-        _uni_err "Usage: m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] <nothing|dtb|kernel-prep|kernel|clean> [...]"
+        _uni_err "Usage: m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] <nothing|dtb|kernel-prep|kernel|package|bootimage|clean> [...]"
         return 2
     fi
     local arg

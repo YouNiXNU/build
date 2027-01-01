@@ -186,6 +186,27 @@ def _expect_str_list(
     return out
 
 
+_SECRET_KEY_RE = re.compile(
+    r"(?:password|passwd|secret|token|lab_user|lab_password|unique_chip_id|private_key)",
+    re.IGNORECASE,
+)
+
+
+def _reject_secret_keys(obj: Any, source_label: str, prefix: str) -> None:
+    """Recursively reject credential/secret/identity keys inside committed TOML configs."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and _SECRET_KEY_RE.search(k):
+                raise SchemaError(
+                    f"{source_label}: '{prefix}.{k}' is forbidden in declarative TOML "
+                    f"(supply credentials/identity only at invocation time via CLI/stdin/env)"
+                )
+            _reject_secret_keys(v, source_label, f"{prefix}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _reject_secret_keys(item, source_label, f"{prefix}[{idx}]")
+
+
 def _expect_str_map(val: Any, source_label: str, field: str) -> dict[str, str]:
     if not isinstance(val, dict):
         raise SchemaError(f"{source_label}: '{field}' must be a table of strings")
@@ -413,9 +434,11 @@ def _validate_legacy_adapter(tbl: Any, source_label: str, prefix: str) -> dict[s
             tbl["bootstrap_command"], source_label, f"{prefix}.bootstrap_command", non_empty=True
         )
     if "bootstrap_env" in tbl:
-        out["bootstrap_env"] = _expect_str_map(
+        b_env = _expect_str_map(
             tbl["bootstrap_env"], source_label, f"{prefix}.bootstrap_env"
         )
+        _reject_secret_keys(b_env, source_label, f"{prefix}.bootstrap_env")
+        out["bootstrap_env"] = b_env
     if "bootstrap_required_outputs" in tbl:
         out["bootstrap_required_outputs"] = _expect_str_list(
             tbl["bootstrap_required_outputs"],
@@ -462,7 +485,9 @@ def _validate_legacy_adapter(tbl: Any, source_label: str, prefix: str) -> dict[s
             tbl["ipsw"], source_label, f"{prefix}.ipsw"
         )
     if "env" in tbl:
-        out["env"] = _expect_str_map(tbl["env"], source_label, f"{prefix}.env")
+        env_map = _expect_str_map(tbl["env"], source_label, f"{prefix}.env")
+        _reject_secret_keys(env_map, source_label, f"{prefix}.env")
+        out["env"] = env_map
     return out
 
 
@@ -729,10 +754,251 @@ def _validate_patch_series_list(
     return out
 
 
+_RAM_LABEL_RE = re.compile(r"^[1-9][0-9]*(?:gb)?$", re.IGNORECASE)
+
+
+def _expect_package_nested_table(
+    tbl: Any, source_label: str, prefix: str
+) -> dict[str, Any]:
+    """Validate nested [package.runtime] / [package.install] tables with strict scalar/list/table types."""
+    if not isinstance(tbl, dict):
+        raise SchemaError(f"{source_label}: '{prefix}' must be a table")
+    _reject_secret_keys(tbl, source_label, prefix)
+    out: dict[str, Any] = {}
+    for k, v in tbl.items():
+        if not isinstance(k, str) or not k or k != k.strip():
+            raise SchemaError(f"{source_label}: '{prefix}' keys must be non-empty clean strings")
+        if isinstance(v, (bool, int)):
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = _expect_str(v, source_label, f"{prefix}.{k}", non_empty=False)
+        elif isinstance(v, list):
+            out[k] = _expect_str_list(v, source_label, f"{prefix}.{k}")
+        elif isinstance(v, dict):
+            out[k] = _expect_package_nested_table(v, source_label, f"{prefix}.{k}")
+        else:
+            raise SchemaError(f"{source_label}: '{prefix}.{k}' has unsupported value type")
+    return out
+
+
+def _validate_package(tbl: Any, source_label: str, prefix: str) -> dict[str, Any]:
+    _check_keys(
+        tbl,
+        {
+            "tool_entry",
+            "legacy_root",
+            "device_dir_rel",
+            "os_arg",
+            "os_profile_rel",
+            "gpu_backend",
+            "default_ram",
+            "allowed_ram_targets",
+            "ram_define_key",
+            "ram_define_format",
+            "data_gib_env",
+            "default_data_gib",
+            "volume_uuid_var",
+            "data_seed_tool",
+            "skip_setup",
+            "auto_login",
+            "skip_extract",
+            "allow_missing_firmware",
+            "extract_files_script",
+            "pre_extract_scripts",
+            "uefi_repo",
+            "uefi_submodules",
+            "edk2_repo",
+            "edk2_submodules",
+            "nativemetal_repo",
+            "cow_dirs",
+            "local_modules",
+            "symlink_maps",
+            "device_symlink_dir_contents",
+            "volume",
+            "size_mib",
+            "max_image_bytes",
+            "ramdisk_max_bytes",
+            "ramdisk_compression",
+            "embed_ramdisk_in_kernel",
+            "header_version",
+            "uefi_dsc",
+            "uefi_config",
+            "uefi_fd_template",
+            "uefi_target",
+            "uefi_defines",
+            "firmware_preflight",
+            "firmware_patches",
+            "firmware_packages",
+            "runtime",
+            "install",
+            "extra_env",
+            "required_tools",
+        },
+        set(),
+        source_label,
+        prefix,
+    )
+    out: dict[str, Any] = {}
+    for k in (
+        "tool_entry",
+        "legacy_root",
+        "device_dir_rel",
+        "os_profile_rel",
+        "data_seed_tool",
+        "uefi_repo",
+        "edk2_repo",
+        "nativemetal_repo",
+        "uefi_dsc",
+    ):
+        if k in tbl:
+            out[k] = _expect_rel_path(tbl[k], source_label, f"{prefix}.{k}")
+
+    for k in (
+        "os_arg",
+        "ram_define_key",
+        "ram_define_format",
+        "data_gib_env",
+        "volume_uuid_var",
+        "volume",
+        "uefi_config",
+        "uefi_fd_template",
+    ):
+        if k in tbl:
+            out[k] = _expect_str(tbl[k], source_label, f"{prefix}.{k}")
+
+    if "gpu_backend" in tbl:
+        gb = _expect_str(tbl["gpu_backend"], source_label, f"{prefix}.gpu_backend").lower()
+        if gb not in ("native", "m2v"):
+            raise SchemaError(f"{source_label}: '{prefix}.gpu_backend' must be 'native' or 'm2v'")
+        out["gpu_backend"] = gb
+
+    if "default_ram" in tbl:
+        dr = _expect_str(tbl["default_ram"], source_label, f"{prefix}.default_ram").lower()
+        if dr != "all" and not _RAM_LABEL_RE.fullmatch(dr):
+            raise SchemaError(
+                f"{source_label}: '{prefix}.default_ram' must be '<N>gb', '<N>', or 'all', got '{dr}'"
+            )
+        out["default_ram"] = dr
+
+    if "allowed_ram_targets" in tbl:
+        raw_rams = _expect_str_list(
+            tbl["allowed_ram_targets"], source_label, f"{prefix}.allowed_ram_targets", non_empty=True
+        )
+        norm_rams: list[str] = []
+        for idx, rval in enumerate(raw_rams):
+            rl = rval.lower()
+            if not _RAM_LABEL_RE.fullmatch(rl):
+                raise SchemaError(
+                    f"{source_label}: '{prefix}.allowed_ram_targets[{idx}]' must be '<N>gb' or '<N>', got '{rval}'"
+                )
+            norm_rams.append(rl if rl.endswith("gb") else f"{rl}gb")
+        out["allowed_ram_targets"] = norm_rams
+
+    for k in ("default_data_gib", "size_mib", "max_image_bytes", "ramdisk_max_bytes"):
+        if k in tbl:
+            out[k] = _expect_int(tbl[k], source_label, f"{prefix}.{k}", positive=True)
+
+    if "header_version" in tbl:
+        hv = _expect_int(tbl["header_version"], source_label, f"{prefix}.header_version")
+        if hv < 0 or hv > 4:
+            raise SchemaError(f"{source_label}: '{prefix}.header_version' must be in 0..4")
+        out["header_version"] = hv
+
+    if "ramdisk_compression" in tbl:
+        rc = _expect_str(tbl["ramdisk_compression"], source_label, f"{prefix}.ramdisk_compression")
+        if rc not in ("none", "uefi-chunks"):
+            raise SchemaError(
+                f"{source_label}: '{prefix}.ramdisk_compression' must be 'none' or 'uefi-chunks'"
+            )
+        out["ramdisk_compression"] = rc
+
+    if "uefi_target" in tbl:
+        ut = _expect_str(tbl["uefi_target"], source_label, f"{prefix}.uefi_target").upper()
+        if ut not in ("DEBUG", "RELEASE"):
+            raise SchemaError(f"{source_label}: '{prefix}.uefi_target' must be 'DEBUG' or 'RELEASE'")
+        out["uefi_target"] = ut
+
+    for k in ("skip_setup", "auto_login", "skip_extract", "allow_missing_firmware", "embed_ramdisk_in_kernel"):
+        if k in tbl:
+            out[k] = _expect_bool(tbl[k], source_label, f"{prefix}.{k}")
+
+    if "extract_files_script" in tbl:
+        efs = _expect_str(tbl["extract_files_script"], source_label, f"{prefix}.extract_files_script")
+        if efs.startswith("device:"):
+            _expect_rel_path(efs[len("device:"):], source_label, f"{prefix}.extract_files_script")
+        else:
+            _expect_rel_path(efs, source_label, f"{prefix}.extract_files_script")
+        out["extract_files_script"] = efs
+
+    for k in ("pre_extract_scripts", "firmware_preflight", "firmware_packages", "required_tools"):
+        if k in tbl:
+            out[k] = _expect_str_list(tbl[k], source_label, f"{prefix}.{k}")
+
+    for k in ("firmware_patches", "cow_dirs"):
+        if k in tbl:
+            out[k] = _expect_str_list(tbl[k], source_label, f"{prefix}.{k}", rel_paths=True)
+
+    for map_k in ("uefi_submodules", "edk2_submodules", "symlink_maps"):
+        if map_k in tbl:
+            raw_map = tbl[map_k]
+            if not isinstance(raw_map, dict):
+                raise SchemaError(f"{source_label}: '{prefix}.{map_k}' must be a table")
+            clean_map: dict[str, str] = {}
+            for dk, sv in raw_map.items():
+                clean_k = _expect_rel_path(dk, source_label, f"{prefix}.{map_k}")
+                clean_v = _expect_rel_path(sv, source_label, f"{prefix}.{map_k}.{clean_k}")
+                clean_map[clean_k] = clean_v
+            out[map_k] = clean_map
+
+    if "local_modules" in tbl:
+        raw_lm = tbl["local_modules"]
+        if not isinstance(raw_lm, dict):
+            raise SchemaError(f"{source_label}: '{prefix}.local_modules' must be a table")
+        lm_out: dict[str, str] = {}
+        for mod_key, ws_rel in raw_lm.items():
+            mk = _expect_str(mod_key, source_label, f"{prefix}.local_modules")
+            if not re.fullmatch(r"[a-z]+:[A-Za-z0-9_.-]+", mk):
+                raise SchemaError(
+                    f"{source_label}: '{prefix}.local_modules.{mk}' key must be '<kind>:<name>'"
+                )
+            lm_out[mk] = _expect_rel_path(ws_rel, source_label, f"{prefix}.local_modules.{mk}")
+        out["local_modules"] = lm_out
+
+    if "device_symlink_dir_contents" in tbl:
+        raw_sdc = tbl["device_symlink_dir_contents"]
+        if not isinstance(raw_sdc, dict):
+            raise SchemaError(f"{source_label}: '{prefix}.device_symlink_dir_contents' must be a table")
+        sdc: dict[str, list[str]] = {}
+        for dest_k, src_list in raw_sdc.items():
+            dk = _expect_rel_path(dest_k, source_label, f"{prefix}.device_symlink_dir_contents")
+            sdc[dk] = _expect_str_list(
+                src_list, source_label, f"{prefix}.device_symlink_dir_contents.{dk}", rel_paths=True
+            )
+        out["device_symlink_dir_contents"] = sdc
+
+    if "uefi_defines" in tbl:
+        defs = _expect_scalar_map(tbl["uefi_defines"], source_label, f"{prefix}.uefi_defines")
+        _reject_secret_keys(defs, source_label, f"{prefix}.uefi_defines")
+        out["uefi_defines"] = defs
+
+    if "extra_env" in tbl:
+        env_map = _expect_str_map(tbl["extra_env"], source_label, f"{prefix}.extra_env")
+        _reject_secret_keys(env_map, source_label, f"{prefix}.extra_env")
+        out["extra_env"] = env_map
+
+    for nested_k in ("runtime", "install"):
+        if nested_k in tbl:
+            out[nested_k] = _expect_package_nested_table(
+                tbl[nested_k], source_label, f"{prefix}.{nested_k}"
+            )
+
+    return out
+
+
 def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, Any]:
     _check_keys(
         data,
-        {"schema_version", "board", "kernel", "dtb", "components", "prelink", "vars"},
+        {"schema_version", "board", "kernel", "dtb", "components", "prelink", "package", "vars"},
         {"schema_version", "board"},
         source_label,
     )
@@ -886,6 +1152,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
             embedded_components = _expect_str_map(c["embedded_components"], source_label, "components.embedded_components")
 
     prelink_out = _validate_prelink(data["prelink"], source_label, "prelink") if "prelink" in data else {}
+    package_out = _validate_package(data["package"], source_label, "package") if "package" in data else {}
     vars_out = _expect_scalar_map(data["vars"], source_label, "vars", forbid_reserved_vars=True) if "vars" in data else {}
 
     return {
@@ -895,6 +1162,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
         "dtb": dtb_out,
         "embedded_components": embedded_components,
         "prelink": prelink_out,
+        "package": package_out,
         "vars": vars_out,
     }
 
@@ -936,6 +1204,7 @@ def _validate_release_override(
             "build_entry",
             "legacy_adapter",
             "prelink",
+            "package",
             "baseline",
             "vars",
         },
@@ -1008,6 +1277,8 @@ def _validate_release_override(
         )
     if "prelink" in tbl:
         out["prelink"] = _validate_prelink(tbl["prelink"], source_label, f"{prefix}.prelink")
+    if "package" in tbl:
+        out["package"] = _validate_package(tbl["package"], source_label, f"{prefix}.package")
     if "baseline" in tbl:
         out["baseline"] = _expect_rel_path(tbl["baseline"], source_label, f"{prefix}.baseline")
     if "vars" in tbl:
@@ -1066,6 +1337,7 @@ def validate_products(
                 "build_entry",
                 "legacy_adapter",
                 "prelink",
+                "package",
                 "baseline",
                 "vars",
                 "releases",
@@ -1150,6 +1422,7 @@ def validate_products(
                 "build_entry": _expect_rel_path(prod["build_entry"], source_label, f"{prefix}.build_entry") if "build_entry" in prod else None,
                 "legacy_adapter": _validate_legacy_adapter(prod["legacy_adapter"], source_label, f"{prefix}.legacy_adapter") if "legacy_adapter" in prod else {},
                 "prelink": _validate_prelink(prod["prelink"], source_label, f"{prefix}.prelink") if "prelink" in prod else {},
+                "package": _validate_package(prod["package"], source_label, f"{prefix}.package") if "package" in prod else {},
                 "baseline": _expect_rel_path(prod["baseline"], source_label, f"{prefix}.baseline") if "baseline" in prod else None,
                 "vars": _expect_scalar_map(prod["vars"], source_label, f"{prefix}.vars", forbid_reserved_vars=True) if "vars" in prod else {},
                 "releases": releases_out,

@@ -35,6 +35,7 @@ from uni.build_cmds import (  # noqa: E402
     run_kernel,
     run_kernel_prep,
     run_nothing,
+    run_package,
 )
 from uni.cli import main as cli_main  # noqa: E402
 from uni.discovery import load_capabilities  # noqa: E402
@@ -58,6 +59,16 @@ from uni.legacy_kernel import (  # noqa: E402
     parse_kconfig_file,
     resolve_jobs,
     run_legacy_adapter,
+)
+from uni.legacy_package import (  # noqa: E402
+    _build_package_env,
+    _prepare_uefi_clang_bin,
+    _strip_firmware_submodules_in_board_toml,
+    extract_secret_variants,
+    parse_ram_targets,
+    redact_secrets,
+    run_legacy_package_build,
+    validate_user_stdin_json,
 )
 from uni.patches import copy_cow_tree  # noqa: E402
 from uni.log import (  # noqa: E402
@@ -3015,6 +3026,685 @@ regression_policy = "device:prelink_policy.json"
                     _check_linux_toolchain_prereq([["bash", str(abs_sh)]], ltree_l5, {})
             finally:
                 shutil.rmtree(ltree_l5, ignore_errors=True)
+
+    def test_25_package_schema_dry_run_cow_sudo_and_secret_redaction(self) -> None:
+        # 1. Schema validation: reject unknown keys, secret keys, non-positive sizes, bad RAM/header_version
+        b_toml = self.top / "device" / "acme" / "beta" / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+
+        for bad_snippet in (
+            '[package]\nunknown_key = 1\n',
+            '[package]\nextra_env = { UNIXNU_LAB_PASSWORD = "leaked" }\n',
+            '[package]\nextra_env = { UNIXNU_UNIQUE_CHIP_ID = "00000001" }\n',
+            '[package]\nruntime = { admin_password = "leaked" }\n',
+            '[package]\nsize_mib = 0\n',
+            '[package]\ndefault_data_gib = -5\n',
+            '[package]\nheader_version = 9\n',
+            '[package]\ndefault_ram = "bogus"\n',
+        ):
+            b_toml.write_text(
+                'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n' + bad_snippet,
+                encoding="utf-8",
+            )
+            with self.assertRaises(SchemaError, msg=f"Should reject: {bad_snippet}"):
+                resolve_target(self.top, "uni_beta-os_v2-reference")
+
+        # 2. --user-stdin validation & non-echoing errors
+        valid_acc = validate_user_stdin_json('{"name": "tester", "password": "S3cr3t!Pass", "real_name": "Test User"}')
+        self.assertIn('"name": "tester"', valid_acc)
+        for bad_payload, secret_probe in (
+            ('not-json-SecretLeak1', "SecretLeak1"),
+            ('{"name": "root", "password": "SecretLeak2"}', "SecretLeak2"),
+            ('{"name": "gooduser", "password": ""}', "gooduser"),
+            ('{"name": "bad:name", "password": "SecretLeak3"}', "SecretLeak3"),
+            ('{"name": "okuser", "password": "SecretLeak4", "extra": 1}', "SecretLeak4"),
+        ):
+            with self.assertRaises(SchemaError) as cm:
+                validate_user_stdin_json(bad_payload)
+            self.assertNotIn(secret_probe, str(cm.exception))
+
+        # 3. RAM target parsing
+        self.assertEqual(
+            parse_ram_targets("8gb", {"allowed_ram_targets": ["8gb", "12gb", "16gb"]}),
+            ("8gb", [("8gb", 8)]),
+        )
+        self.assertEqual(
+            parse_ram_targets("all", {"allowed_ram_targets": ["8gb", "12gb", "16gb"]}),
+            ("all", [("8gb", 8), ("12gb", 12), ("16gb", 16)]),
+        )
+        with self.assertRaises(SchemaError):
+            parse_ram_targets("32gb", {"allowed_ram_targets": ["8gb", "12gb", "16gb"]})
+
+        # 4. Full mock packaging fixture with CoW edk2/uefi/submodules/nativemetal, firmware-first order,
+        #    dry-run, sudo -n unprimed failure, and end-to-end spotless execution
+        self._setup_mock_legacy_fixture()
+        ext = self.top / "external"
+        edk2_src = ext / "edk2"
+        edk2_src.mkdir(parents=True, exist_ok=True)
+        (edk2_src / "MdePkg").mkdir(exist_ok=True)
+        (edk2_src / "MdePkg" / "MdePkg.dec").write_text("# mock dec\n", encoding="utf-8")
+        (edk2_src / ".gitignore").write_text("Build/\n", encoding="utf-8")
+        _git(edk2_src, "init", "-b", "main")
+        _git(edk2_src, "add", "-A")
+        _git(edk2_src, "commit", "-m", "init edk2")
+
+        brotli_src = ext / "edk2-deps" / "brotli"
+        brotli_src.mkdir(parents=True, exist_ok=True)
+        (brotli_src / "brotli.h").write_text("// brotli\n", encoding="utf-8")
+
+        uefi_src = ext / "uefi_board"
+        uefi_src.mkdir(parents=True, exist_ok=True)
+        (uefi_src / "board.dsc").write_text("# mock dsc\n", encoding="utf-8")
+        (uefi_src / ".gitignore").write_text("Build/\nBinaries/\n", encoding="utf-8")
+        _git(uefi_src, "init", "-b", "main")
+        _git(uefi_src, "add", "-A")
+        _git(uefi_src, "commit", "-m", "init uefi")
+
+        mu_src = ext / "uefi-deps" / "mu_plus"
+        mu_src.mkdir(parents=True, exist_ok=True)
+        (mu_src / "mu.txt").write_text("mu\n", encoding="utf-8")
+
+        nm_src = ext / "drivers" / "MockGpuPlugin"
+        nm_src.mkdir(parents=True, exist_ok=True)
+        (nm_src / "lib.rs").write_text("// gpu\n", encoding="utf-8")
+        (nm_src / ".gitignore").write_text("target/\n", encoding="utf-8")
+        _git(nm_src, "init", "-b", "main")
+        _git(nm_src, "add", "-A")
+        _git(nm_src, "commit", "-m", "init gpu plugin")
+
+        soc_src = self.top / "hardware" / "acme" / "soc_b"
+        soc_src.mkdir(parents=True, exist_ok=True)
+        (soc_src / "soc.toml").write_text('schema_version = 2\n', encoding="utf-8")
+        (soc_src / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n', encoding="utf-8")
+        beta_dev_toml = self.top / "device" / "acme" / "beta" / "device.toml"
+        orig_beta_dev = beta_dev_toml.read_text(encoding="utf-8")
+        beta_dev_toml.write_text(
+            orig_beta_dev.replace('arch = "arm64"', 'arch = "arm64"\nplatform_path = "hardware/acme/soc_b"'),
+            encoding="utf-8",
+        )
+
+        ext_up = ext / "upstream"
+        ext_dev = ext / "dev_overlay"
+        (ext_dev / "board.toml").write_text(
+            'schema_version = 2\n[board]\nname = "beta"\n[firmware]\nsubmodules = ["Common/Mu"]\n',
+            encoding="utf-8",
+        )
+        (self.top / "device" / "acme" / "beta" / "configs" / "beta_defconfig").write_text(
+            'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="11111111-2222-3333-4444-555555555555"\n',
+            encoding="utf-8",
+        )
+
+        order_log = self.top / "out" / "pkg_order.log"
+        # Firmware preflight writes into CoW uefi/Binaries and records order
+        (ext_up / "scripts" / "mock-fw-preflight.py").write_text(
+            f"#!/usr/bin/env python3\nimport os, pathlib\n"
+            f"uefi = pathlib.Path(os.environ['UNIXNU_UEFI'])\n"
+            f"assert (uefi / 'Common' / 'Mu' / 'mu.txt').is_file()\n"
+            f"(uefi / 'Binaries').mkdir(exist_ok=True)\n"
+            f"(uefi / 'Binaries' / 'fw.bin').write_bytes(b'FW')\n"
+            f"with open({str(order_log)!r}, 'a') as fh: fh.write('firmware-preflight\\n')\n",
+            encoding="utf-8",
+        )
+        # Extract script verifies Path(__file__).resolve().parents[1] stays inside legacy-device/ (NOT workspace!)
+        (ext_dev / "scripts" / "extract-files.py").write_text(
+            f"#!/usr/bin/env python3\nimport os, pathlib\n"
+            f"dev = pathlib.Path(os.environ['UNIXNU_DEVICE']).resolve()\n"
+            f"script_root = pathlib.Path(__file__).resolve().parents[1]\n"
+            f"assert script_root == dev, f'script escaped legacy-device: {{script_root}} != {{dev}}'\n"
+            f"assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'\n"
+            f"assert os.environ.get('PYTHONPYCACHEPREFIX', '').endswith('/.cache/pycache')\n"
+            f"fw = dev / '.cache' / 'firmware' / 'blob.bin'\n"
+            f"fw.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"fw.write_bytes(b'BLOB')\n"
+            f"with open({str(order_log)!r}, 'a') as fh: fh.write('extract-files\\n')\n",
+            encoding="utf-8",
+        )
+        # Mock legacy unixnu/ipsw.py decrypt_aea for .dmg.aea -> .dmg test
+        (ext_up / "scripts" / "unixnu").mkdir(parents=True, exist_ok=True)
+        (ext_up / "scripts" / "unixnu" / "__init__.py").write_text("", encoding="utf-8")
+        (ext_up / "scripts" / "unixnu" / "ipsw.py").write_text(
+            "from pathlib import Path\n"
+            "def decrypt_aea(path):\n"
+            "    out = Path(path).with_suffix('')\n"
+            "    print('== ipsw: decrypting ' + Path(path).name)\n"
+            "    out.write_bytes(b'DECRYPTED_DMG')\n"
+            "    return out\n",
+            encoding="utf-8",
+        )
+        # Mock data seed tool verifies decrypted .dmg (not .aea), JSON on stdin, volume-uuid
+        (ext_up / "scripts" / "mock-data-seed.py").write_text(
+            f"#!/usr/bin/env python3\nimport argparse, json, pathlib, sys\n"
+            f"p = argparse.ArgumentParser()\n"
+            f"p.add_argument('os_img'); p.add_argument('output')\n"
+            f"p.add_argument('--gib', type=int, required=True)\n"
+            f"p.add_argument('--skip-setup', action='store_true')\n"
+            f"p.add_argument('--user-stdin', action='store_true')\n"
+            f"p.add_argument('--auto-login', action='store_true')\n"
+            f"p.add_argument('--volume-uuid')\n"
+            f"a = p.parse_args()\n"
+            f"assert a.os_img.endswith('.dmg') and not a.os_img.endswith('.aea'), a.os_img\n"
+            f"assert pathlib.Path(a.os_img).read_bytes() == b'DECRYPTED_DMG'\n"
+            f"assert a.gib == 90\n"
+            f"assert a.skip_setup and a.user_stdin and a.auto_login\n"
+            f"assert a.volume_uuid == '11111111-2222-3333-4444-555555555555'\n"
+            f"acc = json.loads(sys.stdin.read())\n"
+            f"assert acc['name'] == 'tester' and acc['password'] == 'S3cr3t!Pass'\n"
+            f"pathlib.Path(a.output).write_bytes(b'SEED_DBR')\n"
+            f"with open({str(order_log)!r}, 'a') as fh: fh.write('data-seed\\n')\n",
+            encoding="utf-8",
+        )
+        # Mock unixnu entrypoint handling ipsw fetch OS, defconfig, build package/payload/firmware, bootimg
+        (ext_up / "unixnu").write_text(
+            f"""#!/usr/bin/env python3
+import os, pathlib, sys
+argv = sys.argv[1:]
+cmd = argv[0]
+assert not pathlib.Path(__file__).is_symlink(), 'legacy-tree/unixnu must be a real file'
+assert pathlib.Path(__file__).resolve().parent.name == 'legacy-tree'
+out_root = pathlib.Path(os.environ['UNIXNU_OUT'])
+work = out_root / 'beta' / 'os_v2' / 'beta'
+work.mkdir(parents=True, exist_ok=True)
+assert '--local-drivers' in argv
+assert '--local-kits' in argv
+local_mods = [argv[i + 1] for i, tok in enumerate(argv) if tok == '--local-module' and i + 1 < len(argv)]
+assert any(m.startswith('refer:edk2=') for m in local_mods), f'missing refer:edk2 in {{local_mods}}'
+assert any(m.startswith('soc:') for m in local_mods), f'missing soc:* in {{local_mods}}'
+for m in local_mods:
+    mp = pathlib.Path(m.split('=', 1)[1])
+    assert not (mp / '.gitmodules').exists(), f'.gitmodules leaked in {{mp}}'
+if cmd == 'ipsw':
+    os_img = out_root / 'ipsw' / 'OS.dmg.aea'
+    os_img.parent.mkdir(parents=True, exist_ok=True)
+    os_img.write_bytes(b'OSAEA')
+    with open({str(order_log)!r}, 'a') as fh: fh.write('ipsw-fetch-os\\n')
+    print(str(os_img))
+elif cmd == 'defconfig':
+    with open({str(order_log)!r}, 'a') as fh: fh.write('defconfig\\n')
+elif cmd == 'build':
+    edk2 = pathlib.Path(os.environ['UNIXNU_EDK2'])
+    assert (edk2 / 'BaseTools/Source/C/BrotliCompress/brotli/brotli.h').is_file()
+    assert (edk2 / 'MdeModulePkg/Library/BrotliCustomDecompressLib/brotli/brotli.h').is_file()
+    assert not (edk2 / '.git').exists()
+    (edk2 / 'Build').mkdir(exist_ok=True)
+    (edk2 / 'Build' / 'gen.o').write_bytes(b'O')
+    nm = pathlib.Path(os.environ['UNIXNU_ROOT']) / 'drivers' / 'MockGpuPlugin'
+    (nm / 'target').mkdir(exist_ok=True)
+    (nm / 'target' / 'plug.o').write_bytes(b'P')
+    if 'payload' in argv:
+        assert (work / 'tree' / 'build' / 'beta-storage' / 'root-policies.bin').is_file()
+        (work / 'payload').mkdir(parents=True, exist_ok=True)
+        (work / 'payload' / 'payload.img').write_bytes(b'PAYLOAD_FAT')
+        with open({str(order_log)!r}, 'a') as fh: fh.write('build-payload\\n')
+    if 'firmware' in argv:
+        assert '--skip-preflight' in argv
+        dev = pathlib.Path(os.environ['UNIXNU_DEVICE'])
+        assert '"submodules" = []' in (dev / 'board.toml').read_text()
+        with open({str(order_log)!r}, 'a') as fh: fh.write('build-firmware-' + os.environ.get('BETA_RAM_GB', '0') + '\\n')
+elif cmd == 'bootimg':
+    assert '--dtb' in argv
+    out_idx = argv.index('-o') + 1
+    pathlib.Path(argv[out_idx]).write_bytes(b'ANDROID!BOOT_' + os.environ.get('BETA_RAM_GB', '0').encode())
+    with open({str(order_log)!r}, 'a') as fh: fh.write('bootimg-' + os.environ.get('BETA_RAM_GB', '0') + '\\n')
+""",
+            encoding="utf-8",
+        )
+        (ext_up / "unixnu").chmod(0o755)
+
+        b_toml.write_text(
+            """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+script_overlays = ["external/dev_overlay/scripts"]
+device_dir_rel = "external/dev_overlay"
+raw_kernel_output = "build/obj/mach"
+[kernel.legacy_adapter.symlink_dir_contents]
+drivers = ["external/drivers"]
+kits = ["external/kits"]
+[kernel.legacy_adapter.device_symlink_dir_contents]
+drivers = ["external/drivers"]
+[package]
+tool_entry = "build/bin/uni-legacy-package"
+legacy_root = "external/upstream"
+device_dir_rel = "external/dev_overlay"
+os_arg = "os_v2"
+os_profile_rel = "profiles/os/os_v2/profile.toml"
+gpu_backend = "native"
+default_ram = "8gb"
+allowed_ram_targets = ["8gb", "12gb"]
+ram_define_key = "BETA_RAM_GB"
+ram_define_format = "{ram_gb}"
+data_gib_env = "UNIXNU_DATA_GIB"
+default_data_gib = 90
+volume_uuid_var = "XNU_OWNER_DATA_VOLUME_UUID"
+data_seed_tool = "scripts/mock-data-seed.py"
+skip_setup = true
+auto_login = true
+skip_extract = false
+extract_files_script = "device:scripts/extract-files.py"
+uefi_repo = "external/uefi_board"
+edk2_repo = "external/edk2"
+nativemetal_repo = "external/drivers/MockGpuPlugin"
+firmware_preflight = ["scripts/mock-fw-preflight.py"]
+volume = "BETAESP"
+size_mib = 256
+header_version = 4
+ramdisk_compression = "uefi-chunks"
+embed_ramdisk_in_kernel = true
+[package.edk2_submodules]
+"BaseTools/Source/C/BrotliCompress/brotli" = "external/edk2-deps/brotli"
+"MdeModulePkg/Library/BrotliCustomDecompressLib/brotli" = "external/edk2-deps/brotli"
+[package.uefi_submodules]
+"Common/Mu" = "external/uefi-deps/mu_plus"
+""",
+            encoding="utf-8",
+        )
+        try:
+            r_beta = resolve_target(self.top, "uni_beta-os_v2-reference")
+            # 4a. Dry run via CLI (`bootimage` alias) with --user-stdin -> offline, no sudo, zero secrets in plan/logs
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with mock.patch.object(sys, "stdin", io.StringIO('{"name": "tester", "password": "S3cr3t!Pass"}')):
+                    rc_dry = cli_main([
+                        "--top", str(self.top),
+                        "build", "--target", "uni_beta-os_v2-reference",
+                        "--dry-run", "--init-data", "--user-stdin", "--ram", "all",
+                        "bootimage",
+                    ])
+            self.assertEqual(rc_dry, 0)
+            plan_path = r_beta.out_dir_abs / "package" / "logs" / "package-plan.json"
+            plan_txt = plan_path.read_text(encoding="utf-8")
+            self.assertNotIn("S3cr3t!Pass", plan_txt)
+            self.assertNotIn("tester", plan_txt)
+            self.assertNotIn(str(self.top), plan_txt)
+            plan_obj = json.loads(plan_txt)
+            self.assertTrue(plan_obj["dry_run"])
+            self.assertTrue(plan_obj["user_stdin_provided"])
+            self.assertEqual(plan_obj["volume_uuid"], "11111111-2222-3333-4444-555555555555")
+            self.assertLess(
+                plan_obj["planned_steps"].index("firmware-preflight"),
+                plan_obj["planned_steps"].index("ipsw-fetch-os"),
+            )
+            art = json.loads((r_beta.out_dir_abs / "manifests" / "artifact-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(art["tasks"]["package"]["status"], "dry_run")
+
+            # Seed prebuilt kernel.macho, bridged kernel build output, and hardware.dtb for real package run
+            kobj = r_beta.out_dir_abs / "kernel" / "obj"
+            kobj.mkdir(parents=True, exist_ok=True)
+            (kobj / "kernel.macho").write_bytes(b"PRELINKED_MACHO")
+            (kobj / "kernel.json").write_text(
+                json.dumps({"candidate_sha256": hashlib.sha256(b"PRELINKED_MACHO").hexdigest()}) + "\n",
+                encoding="utf-8",
+            )
+            rp_dir = r_beta.out_dir_abs / "kernel" / "legacy-tree" / "build" / "beta-storage"
+            rp_dir.mkdir(parents=True, exist_ok=True)
+            (rp_dir / "root-policies.bin").write_bytes(b"VROOTB01")
+            dtb_dir = r_beta.out_dir_abs / "dtb"
+            dtb_dir.mkdir(parents=True, exist_ok=True)
+            (dtb_dir / "hardware.dtb").write_bytes(b"\xd0\x0d\xfe\xed")
+
+            # 4b. Unprimed sudo -n fails cleanly BEFORE fetching OS IPSW
+            eff_p = r_beta.out_dir_abs / "manifests" / "effective-config.json"
+            quiet_log = Logger(quiet=True, stdout=io.StringIO(), stderr=io.StringIO())
+            with mock.patch("uni.legacy_package._check_sudo_primed", return_value=False):
+                with self.assertRaises(BuildExecutionError) as cm_sudo:
+                    run_legacy_package_build(
+                        top=self.top,
+                        out_dir=r_beta.out_dir_abs,
+                        effective_config_path=eff_p,
+                        init_data=True,
+                        user_stdin_json=valid_acc,
+                        logger=quiet_log,
+                    )
+            self.assertIn("sudo", str(cm_sudo.exception))
+            self.assertNotIn("S3cr3t!Pass", str(cm_sudo.exception))
+
+            # 4c. Real mock end-to-end packaging run (simulating root euid so sudo -n is bypassed in unit test)
+            order_log.unlink(missing_ok=True)
+            with mock.patch("os.geteuid", return_value=0):
+                res = run_legacy_package_build(
+                    top=self.top,
+                    out_dir=r_beta.out_dir_abs,
+                    effective_config_path=eff_p,
+                    ram="all",
+                    init_data=True,
+                    user_stdin_json=valid_acc,
+                    logger=quiet_log,
+                )
+            steps = order_log.read_text(encoding="utf-8").splitlines()
+            self.assertLess(steps.index("firmware-preflight"), steps.index("ipsw-fetch-os"))
+            self.assertLess(steps.index("ipsw-fetch-os"), steps.index("data-seed"))
+            self.assertIn("bootimg-8", steps)
+            self.assertIn("bootimg-12", steps)
+            for fname in ("boot-8gb.img", "boot-12gb.img", "payload.img", "data.dbr", "kernel.macho", "package.manifest.json"):
+                self.assertIn(fname, res["staged_files"])
+                self.assertTrue((r_beta.out_dir_abs / "package" / fname).is_file())
+
+            # Zero host paths and zero secrets in package.manifest.json
+            pm_txt = (r_beta.out_dir_abs / "package" / "package.manifest.json").read_text(encoding="utf-8")
+            self.assertNotIn("S3cr3t!Pass", pm_txt)
+            self.assertNotIn("tester", pm_txt)
+            self.assertNotIn(str(self.top), pm_txt)
+
+            # Spotless workspace repos under git status --porcelain --ignored!
+            self.assertEqual(_git(edk2_src, "status", "--porcelain", "--ignored"), "")
+            self.assertEqual(_git(uefi_src, "status", "--porcelain", "--ignored"), "")
+            self.assertEqual(_git(nm_src, "status", "--porcelain", "--ignored"), "")
+            self.assertFalse((ext_dev / ".cache" / "firmware").exists())
+
+            # Verify PATH never prepends Homebrew llvm/bin ahead of /usr/bin, and CLANG_BIN symlink dir works
+            with tempfile.TemporaryDirectory() as fake_keg:
+                fk_llvm = Path(fake_keg) / "llvm" / "bin"
+                fk_lld = Path(fake_keg) / "lld" / "bin"
+                fk_llvm.mkdir(parents=True)
+                fk_lld.mkdir(parents=True)
+                for tool_name in ("clang", "llvm-lib", "llvm-rc", "llvm-nm", "llvm-objcopy"):
+                    tp = fk_llvm / tool_name
+                    tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    tp.chmod(0o755)
+                lp = fk_lld / "lld-link"
+                lp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                lp.chmod(0o755)
+                cb = _prepare_uefi_clang_bin(
+                    Path(fake_keg) / "cache",
+                    llvm_dirs=(str(fk_llvm),),
+                    lld_dirs=(str(fk_lld),),
+                )
+                self.assertIsNotNone(cb)
+                assert cb is not None
+                self.assertTrue(cb.endswith(os.sep))
+                for req_t in ("clang", "llvm-lib", "llvm-rc", "llvm-nm", "llvm-objcopy", "lld-link"):
+                    self.assertTrue((Path(cb) / req_t).is_symlink())
+                with mock.patch("uni.legacy_package._PREPEND_KEG_PATH_DIRS", (str(fk_llvm), str(fk_lld))):
+                    with mock.patch("uni.legacy_package._PACKAGE_LLVM_KEG_DIRS", (str(fk_llvm),)):
+                        with mock.patch("uni.legacy_package._PACKAGE_LLD_KEG_DIRS", (str(fk_lld),)):
+                            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False):
+                                os.environ.pop("CLANG_BIN", None)
+                                penv = _build_package_env(
+                                    top=self.top,
+                                    legacy_tree=r_beta.out_dir_abs / "package" / "legacy-tree",
+                                    legacy_device=r_beta.out_dir_abs / "package" / "legacy-device",
+                                    pkg_unixnu_out=r_beta.out_dir_abs / "package" / "unixnu-out",
+                                    pkg_edk2=None,
+                                    pkg_uefi=None,
+                                    eff=r_beta.effective_config,
+                                    adapter_cfg={},
+                                    pkg_cfg={},
+                                    jobs=4,
+                                    gpu_backend="native",
+                                    data_gib=90,
+                                    unique_chip_id=None,
+                                    skip_extract=True,
+                                )
+                psegs = penv["PATH"].split(os.pathsep)
+                self.assertLess(psegs.index("/usr/bin"), psegs.index(str(fk_llvm)))
+                self.assertTrue(penv["CLANG_BIN"].endswith(os.sep))
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            beta_dev_toml.write_text(orig_beta_dev, encoding="utf-8")
+            order_log.unlink(missing_ok=True)
+            for p in (edk2_src, ext / "edk2-deps", uefi_src, ext / "uefi-deps", nm_src, soc_src):
+                shutil.rmtree(p, ignore_errors=True)
+            (ext_up / "unixnu").unlink(missing_ok=True)
+            (ext_up / "scripts" / "mock-fw-preflight.py").unlink(missing_ok=True)
+            (ext_up / "scripts" / "mock-data-seed.py").unlink(missing_ok=True)
+            (ext_dev / "scripts" / "extract-files.py").unlink(missing_ok=True)
+
+    def test_26_package_audit_h1_m1_l1_l2_security_regressions(self) -> None:
+        # H1: Password variant redaction (raw, JSON-escaped, repr, multi-line) without over-redacting short names
+        multi_pw = 'LINE1_SECRET"QUOTE\nLINE2_SECRET_END'
+        acc_json = validate_user_stdin_json(json.dumps({"name": "build", "password": multi_pw}))
+        variants = extract_secret_variants(acc_json)
+        escaped_pw = json.dumps(multi_pw)[1:-1]
+        for sample in (
+            f"raw={multi_pw}",
+            f"json={escaped_pw}",
+            f"line1=LINE1_SECRET\"QUOTE",
+            f"line2=LINE2_SECRET_END",
+        ):
+            red = redact_secrets(sample, variants)
+            for forbidden_frag in ("LINE1_SECRET", "LINE2_SECRET_END", escaped_pw):
+                self.assertNotIn(forbidden_frag, red)
+        # Ordinary log word matching short account name 'build' stays intact
+        self.assertEqual(redact_secrets("build completed successfully", variants), "build completed successfully")
+
+        # H1 end-to-end: FAIL_SEED and ECHO_ON_OK with JSON-escaped + multi-line password -> ZERO leaks in
+        # stdout, stderr, data-seed.log, uni-output_*.log, package-plan.json, artifact-manifest.json
+        self._setup_mock_legacy_fixture()
+        ext = self.top / "external"
+        ext_up = ext / "upstream"
+        ext_dev = ext / "dev_overlay"
+        (ext_dev / "board.toml").write_text(
+            'schema_version = 2\n[board]\nname = "beta"\n[firmware] # inline comment\nsubmodules = ["Common/Mu"]\n',
+            encoding="utf-8",
+        )
+        # L2: inline comment after [firmware] header still neutralizes submodules
+        self.assertIn(
+            '"submodules" = []',
+            _strip_firmware_submodules_in_board_toml((ext_dev / "board.toml").read_text(encoding="utf-8")),
+        )
+
+        (ext_up / "scripts" / "leaky-seed.py").write_text(
+            """#!/usr/bin/env python3
+import argparse, json, os, pathlib, sys
+p = argparse.ArgumentParser()
+p.add_argument('os_img'); p.add_argument('output')
+p.add_argument('--gib', type=int, required=True)
+p.add_argument('--skip-setup', action='store_true')
+p.add_argument('--user-stdin', action='store_true')
+p.add_argument('--auto-login', action='store_true')
+p.add_argument('--volume-uuid')
+a = p.parse_args()
+raw = sys.stdin.read()
+acc = json.loads(raw)
+pw = acc['password']
+# Verify M1 env scrub in child
+assert 'UNIXNU_LAB_USER' not in os.environ
+assert 'UNIXNU_LAB_PASSWORD' not in os.environ
+assert 'UNI_PKG_USER_STDIN' not in os.environ
+# Deliberately echo raw, JSON-escaped, and per-line password to test redaction!
+print('ECHO_RAW=' + pw)
+print('ECHO_JSON=' + json.dumps(acc))
+if os.environ.get('TEST_FAIL_SEED') == '1':
+    print('error: seed crash with ' + pw, file=sys.stderr)
+    sys.exit(2)
+pathlib.Path(a.output).write_bytes(b'OK_SEED')
+""",
+            encoding="utf-8",
+        )
+        (ext_up / "unixnu").write_text(
+            """#!/usr/bin/env python3
+import os, pathlib, sys
+argv = sys.argv[1:]
+out_root = pathlib.Path(os.environ['UNIXNU_OUT'])
+work = out_root / 'beta' / 'os_v2' / 'beta'
+work.mkdir(parents=True, exist_ok=True)
+if argv[0] == 'ipsw':
+    img = out_root / 'ipsw' / 'OS.dmg'
+    img.parent.mkdir(parents=True, exist_ok=True)
+    img.write_bytes(b'OS')
+    print(str(img))
+elif argv[0] == 'build':
+    if 'payload' in argv:
+        (work / 'payload').mkdir(parents=True, exist_ok=True)
+        (work / 'payload' / 'payload.img').write_bytes(b'PAY')
+elif argv[0] == 'bootimg':
+    pathlib.Path(argv[argv.index('-o') + 1]).write_bytes(b'BOOT')
+""",
+            encoding="utf-8",
+        )
+        (ext_up / "unixnu").chmod(0o755)
+
+        b_toml = self.top / "device" / "acme" / "beta" / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+
+        # M1: _validate_legacy_adapter rejects secret keys in env and bootstrap_env
+        for bad_la in (
+            '[kernel.legacy_adapter.env]\nUNIXNU_LAB_PASSWORD = "x"\n',
+            '[kernel.legacy_adapter.bootstrap_env]\nMY_SECRET_TOKEN = "x"\n',
+        ):
+            b_toml.write_text(
+                'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n' + bad_la,
+                encoding="utf-8",
+            )
+            with self.assertRaises(SchemaError):
+                resolve_target(self.top, "uni_beta-os_v2-reference")
+
+        b_toml.write_text(
+            """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+device_dir_rel = "external/dev_overlay"
+raw_kernel_output = "build/obj/mach"
+[package]
+tool_entry = "build/bin/uni-legacy-package"
+legacy_root = "external/upstream"
+device_dir_rel = "external/dev_overlay"
+os_arg = "os_v2"
+os_profile_rel = "profiles/os/os_v2/profile.toml"
+default_ram = "8gb"
+allowed_ram_targets = ["8gb"]
+default_data_gib = 90
+data_seed_tool = "scripts/leaky-seed.py"
+skip_setup = true
+auto_login = true
+skip_extract = true
+""",
+            encoding="utf-8",
+        )
+        try:
+            r_beta = resolve_target(self.top, "uni_beta-os_v2-reference")
+            kobj = r_beta.out_dir_abs / "kernel" / "obj"
+            kobj.mkdir(parents=True, exist_ok=True)
+            (kobj / "kernel.macho").write_bytes(b"MACHO")
+            (kobj / "kernel.json").write_text(
+                json.dumps({"candidate_sha256": hashlib.sha256(b"MACHO").hexdigest()}) + "\n",
+                encoding="utf-8",
+            )
+
+            # L1: direct uni-legacy-package rejects +8 on --data-gib and -j
+            pkg_bin = str(self.top / "build" / "bin" / "uni-legacy-package")
+            for bad_args in (["--data-gib", "+8"], ["-j", "+4"], ["--data-gib", "0"]):
+                p_bad = subprocess.run(
+                    [sys.executable, "-B", pkg_bin, *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, msg=f"Should reject {bad_args}")
+
+            # Run both FAIL_SEED and ECHO_ON_OK through run_legacy_package_build + run_package redaction check
+            eff_path = self.top / run_nothing(r_beta)["effective_config"]
+            for fail_mode in ("1", "0"):
+                (r_beta.out_dir_abs / "package" / "data.dbr").unlink(missing_ok=True)
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                cap_logger = Logger(no_color=True, stdout=out_buf, stderr=err_buf)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "TEST_FAIL_SEED": fail_mode,
+                        "UNIXNU_LAB_USER": "stray_user",
+                        "UNIXNU_LAB_PASSWORD": "stray_password",
+                        "UNI_PKG_USER_STDIN": "1",
+                    },
+                ):
+                    if fail_mode == "1":
+                        with mock.patch("os.geteuid", return_value=0):
+                            with self.assertRaises(BuildExecutionError) as cm_fail:
+                                run_legacy_package_build(
+                                    top=self.top,
+                                    out_dir=r_beta.out_dir_abs,
+                                    effective_config_path=eff_path,
+                                    init_data=True,
+                                    user_stdin_json=acc_json,
+                                    logger=cap_logger,
+                                )
+                        combined_check = str(cm_fail.exception) + out_buf.getvalue() + err_buf.getvalue()
+                    else:
+                        with mock.patch("os.geteuid", return_value=0):
+                            run_legacy_package_build(
+                                top=self.top,
+                                out_dir=r_beta.out_dir_abs,
+                                effective_config_path=eff_path,
+                                init_data=True,
+                                user_stdin_json=acc_json,
+                                logger=cap_logger,
+                            )
+                        combined_check = out_buf.getvalue() + err_buf.getvalue()
+
+                seed_log = r_beta.out_dir_abs / "package" / "logs" / "data-seed.log"
+                self.assertTrue(seed_log.is_file())
+                seed_log_txt = seed_log.read_text(encoding="utf-8")
+                self.assertIn("<redacted>", seed_log_txt)
+                all_texts = [combined_check, seed_log_txt]
+                for mf in (
+                    r_beta.out_dir_abs / "manifests" / "artifact-manifest.json",
+                    r_beta.out_dir_abs / "package" / "package.manifest.json",
+                ):
+                    if mf.is_file():
+                        all_texts.append(mf.read_text(encoding="utf-8"))
+                for blob in all_texts:
+                    for frag in ("LINE1_SECRET", "LINE2_SECRET_END", escaped_pw, multi_pw):
+                        self.assertNotIn(frag, blob)
+
+            # Verify run_package itself scrubs env, keeps controlling session (process_group=0 for macOS sudo tty_tickets),
+            # uses a dedicated process group for killpg, and redacts raw/json/multi-line secrets in uni-output_*.log + errors
+            parent_sid = os.getsid(0)
+            leaky_tool = self.top / "device" / "acme" / "beta" / "leaky_pkg_tool.py"
+            leaky_tool.write_text(
+                f"#!/usr/bin/env python3\nimport json, os, sys\n"
+                f"assert 'UNIXNU_LAB_USER' not in os.environ\n"
+                f"assert 'UNIXNU_LAB_PASSWORD' not in os.environ\n"
+                f"assert 'UNI_PKG_USER_STDIN' not in os.environ\n"
+                f"assert os.getsid(0) == {parent_sid}\n"
+                f"assert os.getpgrp() == os.getpid()\n"
+                f"acc = json.loads(sys.stdin.read())\n"
+                f"print('RAW=' + acc['password'])\n"
+                f"print('JSON=' + json.dumps(acc))\n"
+                f"print('error: crash ' + acc['password'], file=sys.stderr)\n"
+                f"sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            leaky_tool.chmod(0o755)
+            b_toml.write_text(
+                'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n'
+                '[package]\ntool_entry = "leaky_pkg_tool.py"\n',
+                encoding="utf-8",
+            )
+            try:
+                r_rp = resolve_target(self.top, "uni_beta-os_v2-reference")
+                out_rp, err_rp = io.StringIO(), io.StringIO()
+                rp_logger = Logger(no_color=True, stdout=out_rp, stderr=err_rp)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "UNIXNU_LAB_USER": "stray_u",
+                        "UNIXNU_LAB_PASSWORD": "stray_p",
+                        "UNI_PKG_USER_STDIN": "1",
+                    },
+                ):
+                    with self.assertRaises(BuildExecutionError) as cm_rp:
+                        run_package(r_rp, user_stdin_json=acc_json, logger=rp_logger)
+                rp_blobs = [str(cm_rp.exception), out_rp.getvalue(), err_rp.getvalue()]
+                for log_f in (r_rp.out_dir_abs / "logs").glob("uni-output_*.log"):
+                    rp_blobs.append(log_f.read_text(encoding="utf-8", errors="replace"))
+                for blob in rp_blobs:
+                    for frag in ("LINE1_SECRET", "LINE2_SECRET_END", escaped_pw, multi_pw):
+                        self.assertNotIn(frag, blob)
+            finally:
+                leaky_tool.unlink(missing_ok=True)
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            (ext_up / "unixnu").unlink(missing_ok=True)
+            (ext_up / "scripts" / "leaky-seed.py").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

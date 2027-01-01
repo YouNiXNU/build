@@ -1667,7 +1667,7 @@ def run_legacy_adapter(
 
     steps_executed: list[dict[str, Any]] = []
 
-    # Step 1: Bootstrap pass
+    # Bootstrap pass
     boot_cmd = adapter_cfg.get("bootstrap_command")
     if boot_cmd:
         req_all = list(adapter_cfg.get("bootstrap_required_outputs") or [])
@@ -1704,7 +1704,7 @@ def run_legacy_adapter(
                 }
             )
 
-    # Step 2: pre_archive_scripts
+    # Pre-archive scripts
     for step_name, cmd in pre_archive_cmds:
         _, elapsed = _run_logged_step(
             step_name=step_name,
@@ -1716,7 +1716,7 @@ def run_legacy_adapter(
         )
         steps_executed.append({"step": step_name, "status": "ok", "elapsed_s": round(elapsed, 2)})
 
-    # Step 3: Ordered archives + legacy_outputs sync
+    # Ordered archives and legacy_outputs sync
     for step_name, cmd in archive_plan:
         _, elapsed = _run_logged_step(
             step_name=step_name,
@@ -1729,7 +1729,7 @@ def run_legacy_adapter(
         _sync_component_legacy_outputs(legacy_tree, catalog)
         steps_executed.append({"step": step_name, "status": "ok", "elapsed_s": round(elapsed, 2)})
 
-    # Step 4: Final kernel link
+    # Final kernel link
     link_cmd = adapter_cfg.get("link_command")
     if link_cmd:
         _, elapsed = _run_logged_step(
@@ -1761,7 +1761,7 @@ def run_legacy_adapter(
         "bytes": raw_dst.stat().st_size,
     }
 
-    # Step 5 & 6: Partial IPSW KernelCache fetch + Prelink (with try/finally diagnostic preservation)
+    # Partial IPSW KernelCache fetch and prelink (with try/finally diagnostic preservation)
     if prelink_enabled:
         ipsw_cfg = adapter_cfg.get("ipsw") or {}
         kc_pin = prelink_cfg.get("kernelcache_sha256") or ipsw_cfg.get("kernelcache_sha256")

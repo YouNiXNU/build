@@ -31,14 +31,15 @@
   - `logs/`: plain uncolored `uni-output_<timestamp>.<pid>.log` files (rotated, keeping the 8 newest).
   - `dtb/`: `hardware.dtb`, `device-tree.adt`, `device-tree.normalized.adt`.
   - `kernel/`: isolated `src/`, `obj/`, `logs/`, `legacy-tree/`, `legacy-device/`, and `empty-patches.list`.
-- `m clean` removes only `out/<product>-<release>/<namespace>__<name>/` (including `legacy-tree/` and `legacy-device/`). Shared `out/ipsw/` (or `UNI_IPSW_CACHE_DIR`) and `out/.locks/` are retained across cleans.
+  - `package/`: isolated `legacy-tree/`, `legacy-device/`, `edk2/`, `uefi/`, `firmware-cache/`, `unixnu-out/`, `logs/`, and final outputs (`boot-<ram>.img`, `payload.img`, `data.dbr`, `kernel.macho`, `package.manifest.json`).
+- `m clean` removes only `out/<product>-<release>/<namespace>__<name>/` (including `legacy-tree/`, `legacy-device/`, and `package/`). Shared `out/ipsw/` (or `UNI_IPSW_CACHE_DIR`) and `out/.locks/` are retained across cleans.
 
 ## CLI and Logging
 
 ```sh
 source build/envsetup.sh
 lunch <product>-<release>-<variant>
-m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] <nothing|dtb|kernel-prep|kernel|clean> [...]
+m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] <nothing|dtb|kernel-prep|kernel|package|bootimage|clean> [...]
 ```
 
 | Flag or Env | Behavior |
@@ -47,6 +48,17 @@ m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] <nothing|dtb|kernel-pre
 | `-q`, `--quiet` | Suppress non-essential `[INFO]` / `[STEP]` output. |
 | `-v`, `--verbose` | Emit additional diagnostic `[INFO]` lines. |
 | `--no-color`, `NO_COLOR`, `TERM=dumb` | Disable ANSI escape codes. Color is also disabled automatically on non-TTY streams, in saved log files, and on machine-readable output (`lunch --shell-env`, `lunch --list`, `get_build_var`). |
+| `--ram <8gb\|12gb\|16gb\|all>` | Select UEFI RAM target(s) for `m package` / `m bootimage` (defaults to `package.default_ram`). |
+| `--data-gib <N>`, `UNIXNU_DATA_GIB` | Data volume size in GiB for `--init-data` (defaults to `package.default_data_gib`). |
+| `--gpu-backend <native\|m2v>`, `UNIXNU_GPU_BACKEND` | Metal GPU backend for `m package` (defaults to `package.gpu_backend`). |
+| `--unique-chip-id <HEX>`, `UNIXNU_UNIQUE_CHIP_ID` | Non-zero hex platform seed supplied at invocation time (never committed in TOML). |
+| `--init-data` / `--no-init-data` | Create a first-install Data seed (`data.dbr`) from the OS IPSW image (requires primed `sudo -n` or root; mutually exclusive with `--data-ramdisk`). |
+| `--data-ramdisk <FILE>` | Reuse an existing preserved Data seed (`data.dbr`). |
+| `--skip-extract` / `--no-skip-extract` | Toggle proprietary firmware extraction during `m package`. |
+| `--skip-setup` / `--no-skip-setup` | Toggle marking Setup Assistant done in the Data seed. |
+| `--auto-login` / `--no-auto-login` | Toggle automatic login for `--user-stdin` accounts. |
+| `--user-stdin` | Read `{"name", "password", "real_name"?}` JSON from `stdin` for `--init-data`. Never placed in `argv`, env, logs, manifests, or temp files. Prime `sudo` separately (`sudo -S -p '' -v`) before piping JSON. |
+| `--dry-run`, `UNI_LEGACY_PACKAGE_DRY_RUN=1` | Plan and validate `m package` offline without `sudo` or source mutation, writing `out/.../package/logs/package-plan.json`. |
 
 Log tags follow `[TAG] message`:
 
@@ -121,7 +133,7 @@ Located at `device/<vendor>/<codename>/BoardConfig.toml`.
 
 Located at `device/<vendor>/<codename>/products.toml`. Declares one or more `[[product]]` tables with required keys `name` (`[a-z0-9_]+`), `supported_releases`, and `allowed_base_variants` (`<ns>:<name>`, never `local:`).
 
-Optional fields mirror `BoardConfig.toml` plus `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `baseline`, `build_entry`, `legacy_adapter`, `prelink`, and per-release override tables `[product.releases.<release>]`.
+Optional fields mirror `BoardConfig.toml` plus `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `baseline`, `build_entry`, `legacy_adapter`, `prelink`, `package`, and per-release override tables `[product.releases.<release>]`.
 
 ## OS Profile (`<release>.toml`)
 
@@ -201,6 +213,34 @@ When `kernel.build_entry = "build/bin/uni-legacy-kernel"`, the adapter reads `[k
 - **Placeholder expansion**: `{tree}` and `{top}` expand in `env`, `bootstrap_env`, and `XNU_*` string values parsed from defconfig or fragments (not inside command arrays; `component:<ID>` recipes expand `{tree}`, `{component}`, `{out}`).
 - **Build invalidation**: `.legacy-build-fingerprint.json` inside `legacy-tree/.cache/` hashes `source_tree_sha256`, `XNU_*` variables, `env`, `archive_steps`, `scripts_digest`, `prelink`, `active_page_size`, `extra_cflags`, and `make_args`. Any change wipes stale `build/xnu/ios-obj` objects and `.xnu-*-headers` / `.owner-data-mount-mode` stamps before compiling.
 - **Dry run**: `--dry-run` or `UNI_LEGACY_ADAPTER_DRY_RUN=1` assembles `legacy-tree/`, validates paths and scripts, writes `out/.../kernel/logs/legacy-adapter-plan.json`, and records `status = "dry_run"` in `artifact-manifest.json`.
+
+## Declarative Packaging (`[package]` / `[product.releases.<release>.package]`)
+
+`m package` (alias `m bootimage`) invokes `package.tool_entry` (default `build/bin/uni-legacy-package`) strictly across a subprocess boundary. All writable work stays inside `out/<product>-<release>/<ns>__<name>/package/` with `.git` stripped from CoW copies so workspace repositories stay clean under `git status --ignored`. Credential or identity keys (`*password*`, `*secret*`, `*token*`, `UNIXNU_LAB_USER`, `UNIXNU_LAB_PASSWORD`, `UNIXNU_UNIQUE_CHIP_ID`) are rejected in TOML.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `tool_entry` | rel path | Subprocess package runner (default `build/bin/uni-legacy-package`). |
+| `legacy_root`, `device_dir_rel` | rel path | Workspace paths to legacy root and device tree. |
+| `os_arg`, `os_profile_rel` | string / rel path | Legacy `--os` selector and profile path. |
+| `gpu_backend` | string | Default GPU backend (`native` or `m2v`). |
+| `default_ram`, `allowed_ram_targets` | string / list | Default RAM label (e.g. `8gb`) and allowed RAM targets (`all` expands to all). |
+| `ram_define_key`, `ram_define_format` | string | Firmware define key and format template (default `{ram_gb}`). |
+| `data_gib_env`, `default_data_gib` | string / pos int | Env key (default `UNIXNU_DATA_GIB`) and default Data seed size in GiB. |
+| `volume_uuid_var`, `data_seed_tool` | string / rel path | Config key providing Data volume UUID and seed generator script path. |
+| `skip_setup`, `auto_login`, `skip_extract`, `allow_missing_firmware` | bool | Default toggles overridable via CLI flags. |
+| `extract_files_script`, `pre_extract_scripts` | string / list | Optional proprietary extraction and pre-extract scripts. |
+| `uefi_repo`, `uefi_submodules` | rel path / table | UEFI repo and flat submodule map CoW-staged into `package/uefi/`. |
+| `edk2_repo`, `edk2_submodules` | rel path / table | EDK II repo and flat submodule map CoW-staged into `package/edk2/`. |
+| `nativemetal_repo`, `cow_dirs` | rel path / list | Writable driver/plugin repos CoW-cloned into `package/legacy-tree/` without `.git`. |
+| `local_modules` | table | Optional `<kind>:<name> = <ws_rel>` overrides forwarded via `--local-module` (SoC `platform_path`, `edk2`, and `legacy-tree/` `drivers`/`kits`/`patches`/`package`/`refer` are auto-wired). |
+| `symlink_maps`, `device_symlink_dir_contents` | table | Additional symlinks merged into `package/legacy-tree/` and `package/legacy-device/`. |
+| `volume`, `size_mib`, `max_image_bytes`, `ramdisk_max_bytes`, `ramdisk_compression`, `embed_ramdisk_in_kernel`, `header_version` | scalar | Declarative payload FAT and boot image parameters. |
+| `uefi_dsc`, `uefi_config`, `uefi_fd_template`, `uefi_target`, `uefi_defines`, `firmware_preflight`, `firmware_patches`, `firmware_packages` | scalar / list / table | Declarative UEFI firmware build and preflight specification. |
+| `runtime`, `install`, `extra_env`, `required_tools` | table / list | Declarative runtime/install metadata, non-secret env vars, and host tool prerequisites. |
+
+- **Disk-budget order**: `firmware_preflight` executes before `ipsw fetch OS` and `data-seed` so large vendor archives are extracted and deleted before decrypting the OS disk image. `package/unixnu-out/ipsw` symlinks to shared `out/ipsw/`.
+- **Account and `sudo` discipline**: `--user-stdin` validates `{"name", "password", "real_name"?}` JSON in memory and pipes it strictly to `stdin` of `data_seed_tool` after verifying `sudo -n true` (or root). Passwords never appear in `argv`, environment variables, logs, manifests, or temp files.
 
 ## L1-L4 Equivalence Verification (`uni verify equivalence`)
 

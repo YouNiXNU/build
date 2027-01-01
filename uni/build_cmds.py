@@ -29,6 +29,7 @@ from .discovery import (
 from .errors import BuildExecutionError, SchemaError, UniError
 from .git_info import get_subprocess_timeout
 from .legacy_kernel import resolve_jobs
+from .legacy_package import extract_secret_variants, redact_secrets
 from .log import Logger, colorize_subprocess_line, extract_failure_block, rotate_logs, strip_ansi
 from .patches import prepare_isolated_kernel_source
 from .provenance import write_artifact_manifest, write_resolution_manifests
@@ -843,6 +844,393 @@ def run_kernel(
         return {
             "artifacts": artifacts,
             "source_prep": prep,
+            "output_log": rel_posix(run_log_path, resolved.top),
+        }
+
+
+def run_package(
+    resolved: ResolvedTarget,
+    *,
+    jobs: int | None = None,
+    ram: str | None = None,
+    data_gib: int | None = None,
+    gpu_backend: str | None = None,
+    unique_chip_id: str | None = None,
+    init_data: bool = False,
+    data_ramdisk: str | None = None,
+    skip_extract: bool | None = None,
+    skip_setup: bool | None = None,
+    auto_login: bool | None = None,
+    user_stdin_json: str | None = None,
+    dry_run: bool = False,
+    logger: Logger | None = None,
+) -> dict[str, Any]:
+    """Run declarative packaging (`m package` / `m bootimage`) via subprocess boundary."""
+    eff_jobs = resolve_jobs(jobs)
+    with target_lock(resolved):
+        refs = write_resolution_manifests(resolved)
+        pkg_cfg = resolved.effective_config.get("package") or {}
+        if not pkg_cfg:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                missing_prerequisites=["config: [package] / [product.releases.<rel>.package] is not configured"],
+            )
+            raise BuildExecutionError(
+                "m package failed: target has no declarative [package] configuration"
+            )
+
+        missing: list[str] = []
+        for t in pkg_cfg.get("required_tools") or []:
+            if _check_tool_in_path(t) is None:
+                missing.append(f"tool: '{t}' not found in PATH")
+
+        tool_entry_rel = pkg_cfg.get("tool_entry") or "build/bin/uni-legacy-package"
+        try:
+            tool_entry_abs = _resolve_workspace_or_device_path(
+                resolved.top, resolved.device.device_dir, tool_entry_rel, "package.tool_entry"
+            )
+        except UniError as exc:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                details={"step": "validate_tool_entry", "error": str(exc)},
+            )
+            raise
+
+        if not tool_entry_abs.is_file():
+            missing.append(f"file: package.tool_entry '{tool_entry_rel}' not found")
+
+        if missing:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                missing_prerequisites=missing,
+            )
+            raise BuildExecutionError(
+                "m package failed: missing prerequisites:\n  - " + "\n  - ".join(missing)
+            )
+
+        out_logs_dir = resolved.out_dir_abs / "logs"
+        if out_logs_dir.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write build logs into symlinked directory '{rel_posix(out_logs_dir, resolved.top)}'"
+            )
+        out_logs_dir.mkdir(parents=True, exist_ok=True)
+        ts_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        run_log_path = out_logs_dir / f"uni-output_{ts_stamp}.{os.getpid()}.log"
+        if run_log_path.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write symlinked build log '{rel_posix(run_log_path, resolved.top)}'"
+            )
+
+        pkg_root = resolved.out_dir_abs / "package"
+        if pkg_root.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write package outputs into symlinked directory '{rel_posix(pkg_root, resolved.top)}'"
+            )
+        pkg_root.mkdir(parents=True, exist_ok=True)
+
+        run_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("UNIXNU_LAB_USER", "UNIXNU_LAB_PASSWORD", "UNI_PKG_USER_STDIN")
+        }
+        run_env.update(
+            {
+                "UNI_TOP": str(resolved.top),
+                "UNI_TARGET": resolved.canonical_target,
+                "UNI_OUT_DIR": str(resolved.out_dir_abs),
+                "UNI_EFFECTIVE_CONFIG": str(resolved.top / refs["effective_config"]["path"]),
+                "JOBS": str(eff_jobs),
+                "UNI_JOBS": str(eff_jobs),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+        eff_dry_run = bool(dry_run or os.environ.get("UNI_LEGACY_PACKAGE_DRY_RUN") == "1")
+
+        cmd = [str(tool_entry_abs), "-j", str(eff_jobs)]
+        if eff_dry_run:
+            cmd.append("--dry-run")
+        if ram:
+            cmd.extend(["--ram", str(ram)])
+        if data_gib is not None:
+            cmd.extend(["--data-gib", str(data_gib)])
+        if gpu_backend:
+            cmd.extend(["--gpu-backend", str(gpu_backend)])
+        if unique_chip_id:
+            cmd.extend(["--unique-chip-id", str(unique_chip_id)])
+        if init_data:
+            cmd.append("--init-data")
+        if data_ramdisk:
+            cmd.extend(["--data-ramdisk", str(data_ramdisk)])
+        if skip_extract is True:
+            cmd.append("--skip-extract")
+        elif skip_extract is False:
+            cmd.append("--no-skip-extract")
+        if skip_setup is True:
+            cmd.append("--skip-setup")
+        elif skip_setup is False:
+            cmd.append("--no-skip-setup")
+        if auto_login is True:
+            cmd.append("--auto-login")
+        elif auto_login is False:
+            cmd.append("--no-auto-login")
+        if user_stdin_json is not None:
+            cmd.append("--user-stdin")
+        if logger is not None and not logger.out_color:
+            cmd.append("--no-color")
+
+        build_timeout: float | None = None
+        raw_bt = os.environ.get("UNI_BUILD_TIMEOUT")
+        if raw_bt and raw_bt.strip():
+            try:
+                v = float(raw_bt.strip())
+                if v > 0:
+                    build_timeout = v
+            except ValueError:
+                pass
+
+        stream_live = (
+            os.environ.get("UNI_STREAM_BUILD_OUTPUT") == "1"
+            or (logger is not None and not logger.quiet)
+        )
+        collected_lines: list[str] = []
+
+        def _terminate_pg(proc: subprocess.Popen[bytes]) -> None:
+            pgid: int | None = None
+            try:
+                pgid = os.getpgid(proc.pid)
+            except ProcessLookupError:
+                return
+            except OSError:
+                pgid = None
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except (ProcessLookupError, OSError):
+                return
+            try:
+                proc.wait(timeout=0.3)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        secret_tokens = extract_secret_variants(user_stdin_json)
+
+        try:
+            with run_log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
+                def _emit_line(raw_line: str) -> None:
+                    plain = redact_secrets(strip_ansi(raw_line.rstrip("\r\n")), secret_tokens)
+                    log_fh.write(plain + "\n")
+                    collected_lines.append(plain)
+                    if stream_live:
+                        if logger is not None:
+                            styled = colorize_subprocess_line(
+                                plain, use_color=logger.out_color, use_256=logger.use_256
+                            )
+                            logger.stdout.write(styled + "\n")
+                            logger.stdout.flush()
+                        else:
+                            sys.stdout.write(plain + "\n")
+                            sys.stdout.flush()
+
+                deadline = (time.monotonic() + build_timeout) if build_timeout is not None else None
+                with subprocess.Popen(
+                    cmd,
+                    env=run_env,
+                    stdin=subprocess.PIPE if user_stdin_json is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                    process_group=0,
+                ) as proc:
+                    try:
+                        if user_stdin_json is not None and proc.stdin is not None:
+                            try:
+                                proc.stdin.write(user_stdin_json.encode("utf-8"))
+                                proc.stdin.flush()
+                            except BrokenPipeError:
+                                pass
+                            finally:
+                                proc.stdin.close()
+                        assert proc.stdout is not None
+                        fd = proc.stdout.fileno()
+                        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        pending = ""
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(fd, selectors.EVENT_READ)
+                            while True:
+                                if deadline is not None:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise subprocess.TimeoutExpired(cmd, build_timeout or 0.0)
+                                    wait_slice: float | None = min(remaining, 0.2)
+                                else:
+                                    wait_slice = 0.2
+                                events = sel.select(timeout=wait_slice)
+                                if events:
+                                    chunk = os.read(fd, 4096)
+                                    if not chunk:
+                                        break
+                                    pending += decoder.decode(chunk, final=False)
+                                    while "\n" in pending:
+                                        line, pending = pending.split("\n", 1)
+                                        _emit_line(line)
+                        pending += decoder.decode(b"", final=True)
+                        if pending:
+                            _emit_line(pending)
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 and proc.poll() is None:
+                                raise subprocess.TimeoutExpired(cmd, build_timeout or 0.0)
+                            proc.wait(timeout=max(0.0, remaining))
+                        else:
+                            proc.wait()
+                        rc = int(proc.returncode)
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                        _terminate_pg(proc)
+                        raise
+        except subprocess.TimeoutExpired as exc:
+            rotate_logs(out_logs_dir, prefix="uni-output_", keep=8)
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                details={"step": "package", "error": f"timed out after {build_timeout}s"},
+            )
+            raise BuildExecutionError(f"m package timed out after {build_timeout}s") from exc
+
+        rotate_logs(out_logs_dir, prefix="uni-output_", keep=8)
+
+        if rc != 0:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                details={"step": "package", "returncode": rc},
+            )
+            extracted = redact_secrets(extract_failure_block("\n".join(collected_lines)), secret_tokens)
+            if len(extracted) > 4000:
+                extracted = extracted[-4000:]
+            raise BuildExecutionError(f"m package failed (exit {rc}): {extracted}")
+
+        if eff_dry_run:
+            plan_file = pkg_root / "logs" / "package-plan.json"
+            dry_details: dict[str, Any] = {
+                "dry_run": True,
+                "output_log": rel_posix(run_log_path, resolved.top),
+            }
+            if plan_file.is_file():
+                dry_details["plan_path"] = rel_posix(plan_file, resolved.top)
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="dry_run",
+                artifacts=[],
+                details=dry_details,
+            )
+            return {
+                "artifacts": [],
+                "dry_run": True,
+                "details": dry_details,
+                "output_log": rel_posix(run_log_path, resolved.top),
+            }
+
+        artifacts: list[dict[str, Any]] = []
+        pkg_manifest = pkg_root / "package.manifest.json"
+        if pkg_manifest.is_file():
+            try:
+                mdata = json.loads(pkg_manifest.read_text(encoding="utf-8"))
+                for name, info in sorted((mdata.get("outputs") or {}).items()):
+                    rel_p = info.get("path")
+                    if not rel_p:
+                        continue
+                    abs_p = ensure_within_workspace(resolved.top / rel_p, resolved.top, f"package.output:{name}")
+                    if abs_p.is_file():
+                        artifacts.append(
+                            {
+                                "kind": "package_output",
+                                "name": name,
+                                "path": rel_posix(abs_p, resolved.top),
+                                "sha256": sha256_file(abs_p),
+                                "bytes": abs_p.stat().st_size,
+                            }
+                        )
+            except (OSError, json.JSONDecodeError):
+                pass
+            artifacts.append(
+                {
+                    "kind": "package_manifest",
+                    "name": "package.manifest.json",
+                    "path": rel_posix(pkg_manifest, resolved.top),
+                    "sha256": sha256_file(pkg_manifest),
+                    "bytes": pkg_manifest.stat().st_size,
+                }
+            )
+        else:
+            for produced in sorted(pkg_root.iterdir()):
+                if produced.is_file() and not produced.is_symlink():
+                    artifacts.append(
+                        {
+                            "kind": "package_output",
+                            "name": produced.name,
+                            "path": rel_posix(produced, resolved.top),
+                            "sha256": sha256_file(produced),
+                            "bytes": produced.stat().st_size,
+                        }
+                    )
+
+        if not artifacts:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="package",
+                status="failed",
+                artifacts=[],
+                details={"step": "verify_outputs"},
+            )
+            raise BuildExecutionError(
+                "m package command exited 0 but produced no artifacts under package/"
+            )
+
+        write_artifact_manifest(
+            resolved,
+            manifest_refs=refs,
+            task="package",
+            status="ok",
+            artifacts=artifacts,
+            details={"output_log": rel_posix(run_log_path, resolved.top)},
+        )
+        return {
+            "artifacts": artifacts,
             "output_log": rel_posix(run_log_path, resolved.top),
         }
 

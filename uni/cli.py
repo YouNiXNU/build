@@ -19,11 +19,13 @@ from .build_cmds import (
     run_kernel,
     run_kernel_prep,
     run_nothing,
+    run_package,
 )
 from .discovery import find_workspace_top
 from .equivalence import run_verify_equivalence
 from .errors import SchemaError, UniError
 from .legacy_kernel import parse_strict_positive_int, resolve_jobs
+from .legacy_package import validate_user_stdin_json
 from .log import Logger, supports_color
 from .resolver import list_available_targets, resolve_target
 
@@ -69,8 +71,36 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
     tail = argv[b_idx + 1 :]
     opts: list[str] = []
     pos: list[str] = []
-    value_flags = {"--top", "--target", "--unique-chip-id", "-j", "--jobs"}
-    bool_flags = {"--no-color", "-q", "--quiet", "-v", "--verbose", "-h", "--help"}
+    value_flags = {
+        "--top",
+        "--target",
+        "--unique-chip-id",
+        "-j",
+        "--jobs",
+        "--ram",
+        "--data-gib",
+        "--gpu-backend",
+        "--data-ramdisk",
+    }
+    bool_flags = {
+        "--no-color",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-h",
+        "--help",
+        "--init-data",
+        "--no-init-data",
+        "--skip-extract",
+        "--no-skip-extract",
+        "--skip-setup",
+        "--no-skip-setup",
+        "--auto-login",
+        "--no-auto-login",
+        "--user-stdin",
+        "--dry-run",
+    }
     idx = 0
     while idx < len(tail):
         tok = tail[idx]
@@ -88,7 +118,18 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
             opts.append(tok)
             idx += 1
         elif (
-            tok.startswith(("--top=", "--target=", "--unique-chip-id=", "--jobs="))
+            tok.startswith(
+                (
+                    "--top=",
+                    "--target=",
+                    "--unique-chip-id=",
+                    "--jobs=",
+                    "--ram=",
+                    "--data-gib=",
+                    "--gpu-backend=",
+                    "--data-ramdisk=",
+                )
+            )
             or (tok.startswith("-j") and len(tok) > 2)
         ):
             opts.append(tok)
@@ -154,12 +195,26 @@ def _build_parser(raw_argv: list[str] | None = None) -> argparse.ArgumentParser:
     p_build.add_argument(
         "--unique-chip-id",
         default=None,
-        help="Optional hex chip seed passed to ADT generator during 'dtb'",
+        help="Optional non-zero hex chip seed passed to ADT generator or 'package'",
     )
+    p_build.add_argument("--ram", default=None, help="Package RAM target (e.g. 8gb, 12gb, 16gb, all)")
+    p_build.add_argument("--data-gib", type=_positive_int, default=None, help="Package Data volume size in GiB (>= 1)")
+    p_build.add_argument("--gpu-backend", choices=["native", "m2v"], default=None, help="Package Metal GPU backend")
+    p_build.add_argument("--init-data", action="store_true", default=False, help="Create first-install Data seed during 'package'")
+    p_build.add_argument("--no-init-data", action="store_true", default=False, help="Do not create first-install Data seed")
+    p_build.add_argument("--data-ramdisk", default=None, help="Existing Data ramdisk seed file for 'package'")
+    p_build.add_argument("--skip-extract", action="store_true", default=False, help="Skip proprietary firmware extraction")
+    p_build.add_argument("--no-skip-extract", action="store_true", default=False, help="Run proprietary firmware extraction")
+    p_build.add_argument("--skip-setup", action="store_true", default=False, help="Mark Setup Assistant done in Data seed")
+    p_build.add_argument("--no-skip-setup", action="store_true", default=False, help="Do not mark Setup Assistant done")
+    p_build.add_argument("--auto-login", action="store_true", default=False, help="Enable automatic login for --user-stdin account")
+    p_build.add_argument("--no-auto-login", action="store_true", default=False, help="Disable automatic login")
+    p_build.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin for 'package'")
+    p_build.add_argument("--dry-run", action="store_true", default=False, help="Plan 'package' without executing or requiring sudo")
     p_build.add_argument(
         "goals",
         nargs="+",
-        choices=["nothing", "dtb", "kernel-prep", "kernel", "clean"],
+        choices=["nothing", "dtb", "kernel-prep", "kernel", "package", "bootimage", "clean"],
         help="Build goal(s) to execute",
     )
 
@@ -259,6 +314,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "build":
             eff_jobs = resolve_jobs(args.jobs)
             resolved = resolve_target(top, _require_target_arg(args.target))
+            if args.init_data and args.no_init_data:
+                raise SchemaError("--init-data and --no-init-data cannot be combined")
+            if args.skip_extract and args.no_skip_extract:
+                raise SchemaError("--skip-extract and --no-skip-extract cannot be combined")
+            if args.skip_setup and args.no_skip_setup:
+                raise SchemaError("--skip-setup and --no-skip-setup cannot be combined")
+            if args.auto_login and args.no_auto_login:
+                raise SchemaError("--auto-login and --no-auto-login cannot be combined")
+            pkg_skip_extract = True if args.skip_extract else (False if args.no_skip_extract else None)
+            pkg_skip_setup = True if args.skip_setup else (False if args.no_skip_setup else None)
+            pkg_auto_login = True if args.auto_login else (False if args.no_auto_login else None)
+            pkg_user_stdin: str | None = None
+            if args.user_stdin:
+                pkg_user_stdin = validate_user_stdin_json(sys.stdin.read())
             total_started = time.monotonic()
             phase_timings: list[tuple[str, float]] = []
             try:
@@ -296,6 +365,32 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             logger.pass_(
                                 f"kernel: {resolved.canonical_target} ({len(res['artifacts'])} artifacts)"
+                            )
+                    elif goal in ("package", "bootimage"):
+                        logger.step(f"package {resolved.canonical_target} (-j{eff_jobs})")
+                        res = run_package(
+                            resolved,
+                            jobs=eff_jobs,
+                            ram=args.ram,
+                            data_gib=args.data_gib,
+                            gpu_backend=args.gpu_backend,
+                            unique_chip_id=args.unique_chip_id,
+                            init_data=bool(args.init_data),
+                            data_ramdisk=args.data_ramdisk,
+                            skip_extract=pkg_skip_extract,
+                            skip_setup=pkg_skip_setup,
+                            auto_login=pkg_auto_login,
+                            user_stdin_json=pkg_user_stdin,
+                            dry_run=bool(args.dry_run),
+                            logger=logger,
+                        )
+                        if res.get("output_log"):
+                            logger.info(f"output log: {res['output_log']}")
+                        if res.get("dry_run"):
+                            logger.warn(f"package dry-run completed ({resolved.canonical_target})")
+                        else:
+                            logger.pass_(
+                                f"package: {resolved.canonical_target} ({len(res['artifacts'])} artifacts)"
                             )
                     elif goal == "clean":
                         logger.step(f"clean {resolved.canonical_target}")

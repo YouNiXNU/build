@@ -467,6 +467,57 @@ def _merge_legacy_adapter(base: dict[str, Any], overlay: dict[str, Any]) -> dict
     return merged
 
 
+def _merge_package(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Merge declarative [package] tables: nested maps merge by key, scalars/lists override."""
+    merged: dict[str, Any] = {}
+    for k, v in base.items():
+        if isinstance(v, dict):
+            merged[k] = {
+                dk: list(dv) if isinstance(dv, list) else (dict(dv) if isinstance(dv, dict) else dv)
+                for dk, dv in v.items()
+            }
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    dict_merge_keys = {
+        "uefi_submodules",
+        "edk2_submodules",
+        "local_modules",
+        "symlink_maps",
+        "uefi_defines",
+        "extra_env",
+        "runtime",
+        "install",
+    }
+    for k, v in overlay.items():
+        if k in dict_merge_keys and isinstance(v, dict):
+            cur = dict(merged.get(k) or {})
+            for dk, dv in v.items():
+                if isinstance(dv, dict) and isinstance(cur.get(dk), dict):
+                    sub = dict(cur[dk])
+                    sub.update(dv)
+                    cur[dk] = sub
+                elif isinstance(dv, list):
+                    cur[dk] = list(dv)
+                else:
+                    cur[dk] = dv
+            merged[k] = cur
+        elif k == "device_symlink_dir_contents" and isinstance(v, dict):
+            cur = {
+                dk: list(dv) if isinstance(dv, list) else dv
+                for dk, dv in (merged.get(k) or {}).items()
+            }
+            for dk, dv in v.items():
+                cur[dk] = list(dv)
+            merged[k] = cur
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def _default_required_tools(capabilities: dict[str, Any]) -> list[str]:
     by_os = capabilities["kernel"].get("required_tools_by_os") or {}
     host_key = "darwin" if sys.platform == "darwin" else ("linux" if sys.platform.startswith("linux") else sys.platform)
@@ -626,6 +677,10 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
     if prelink_cfg:
         record_scalar("prelink", device.board_file)
 
+    package_cfg: dict[str, Any] = _merge_package({}, device.board_cfg.get("package") or {})
+    if package_cfg:
+        record_scalar("package", device.board_file)
+
     dts_path: str | None = b_dtb["dts"] or hw_sec.get("dts_entry")
     if dts_path is not None:
         record_scalar("dtb.dts", device.board_file if b_dtb["dts"] else device.device_file)
@@ -731,7 +786,7 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         nonlocal defconfig, config_fragments, components_items, archive_order
         nonlocal boot_args, text_fixups, make_args, extra_cflags
         nonlocal arm64_link_addr, arm64_plkseg_addr, large_memory_define, driverkit_tag, trustcache_tag
-        nonlocal kernel_configuration, embedded_components, prelink_cfg
+        nonlocal kernel_configuration, embedded_components, prelink_cfg, package_cfg
         nonlocal kernel_build_entry, legacy_adapter
         nonlocal patch_series_rel, soc_patch_series_rel, os_patch_series_rel, patch_series_list
         nonlocal dts_path, dtb_include_dirs, adt_tool, adt_pipeline, adt_config, adt_args
@@ -829,6 +884,9 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         if layer.get("legacy_adapter"):
             legacy_adapter = _merge_legacy_adapter(legacy_adapter, layer["legacy_adapter"])
             record_scalar("kernel.legacy_adapter", src)
+        if layer.get("package"):
+            package_cfg = _merge_package(package_cfg, layer["package"])
+            record_scalar("package", src)
         if layer.get("baseline") is not None:
             baseline_hint = layer["baseline"]
             record_scalar("verification.baseline", src)
@@ -1069,6 +1127,36 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
                             )
                             participating_paths.append(rel_posix(child_res, top))
 
+    if package_cfg:
+        pkg_rel_paths: list[str] = []
+        for k in ("tool_entry", "legacy_root", "device_dir_rel", "uefi_repo", "edk2_repo", "nativemetal_repo"):
+            if package_cfg.get(k):
+                pkg_rel_paths.append(package_cfg[k])
+        pkg_rel_paths.extend(package_cfg.get("cow_dirs", []))
+        for map_k in ("uefi_submodules", "edk2_submodules", "local_modules", "symlink_maps"):
+            pkg_rel_paths.extend((package_cfg.get(map_k) or {}).values())
+        for rel_p in pkg_rel_paths:
+            cand = top / rel_p
+            if cand.exists():
+                resolved_p = ensure_within_workspace(cand, top, f"package:{rel_p}")
+                participating_paths.append(rel_posix(resolved_p, top))
+        for src_dirs in (package_cfg.get("device_symlink_dir_contents") or {}).values():
+            for src_dir_rel in src_dirs:
+                cand_dir = top / src_dir_rel
+                if cand_dir.is_dir():
+                    resolved_dir = ensure_within_workspace(
+                        cand_dir, top, f"package.device_symlink_dir_contents:{src_dir_rel}"
+                    )
+                    if find_enclosing_git_repo(resolved_dir, top) is not None:
+                        participating_paths.append(rel_posix(resolved_dir, top))
+                    for child in sorted(resolved_dir.iterdir()):
+                        if child.name in (".git", "__pycache__"):
+                            continue
+                        child_res = ensure_within_workspace(
+                            child, top, f"package:{src_dir_rel}/{child.name}"
+                        )
+                        participating_paths.append(rel_posix(child_res, top))
+
     # Resolve declared patch series in exact declared order
     patches: list[ResolvedPatch] = []
     xnu_gen = os_profile.config["os"]["xnu_generation"]
@@ -1229,6 +1317,7 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
             "archive_order": archive_order,
         },
         "prelink": prelink_cfg,
+        "package": package_cfg,
         "tuning": {
             "params": tuning_params,
         },
