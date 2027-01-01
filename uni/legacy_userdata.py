@@ -132,8 +132,8 @@ from unixnu import udif
 
 BLOCK = 4096
 img = udif.Image(dmg_path)
-if img.size <= 0 or img.size % BLOCK != 0:
-    raise SystemExit(f"UDIF image raw size {img.size} is not a positive multiple of {BLOCK}")
+if img.size <= 0:
+    raise SystemExit(f"UDIF image raw size {img.size} is not positive")
 
 image_hasher = hashlib.sha256()
 table_hasher = hashlib.sha256()
@@ -165,8 +165,17 @@ try:
                 table_hasher.update(out_batch)
                 del mv
                 del buf[:full_len]
+        # Apple's older iPadOS/iOS disk images are 512-byte-sector images whose
+        # raw size is not always a 4 KiB multiple.  The signed VROOT policy's
+        # block count is ceil(image_bytes / 4096), so the final partial block is
+        # hashed as its actual bytes.  image_sha256 remains over the
+        # exact raw bytes.
         if buf:
-            raise SystemExit(f"Trailing non-block-aligned bytes ({len(buf)}) in {dmg_path.name}")
+            digest = hashlib.sha256(bytes(buf)).digest()
+            fh.write(digest)
+            table_hasher.update(digest)
+            blocks += 1
+            buf.clear()
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_name, out_path)
@@ -280,10 +289,8 @@ def _hash_raw_stream_to_vroot(
     label: str,
 ) -> dict[str, Any]:
     """Stream raw bytes from a binary handle into a VerifiedRoot per-4KiB SHA-256 hashes.bin."""
-    if expected_size <= 0 or expected_size % BLOCK_SIZE != 0:
-        raise BuildExecutionError(
-            f"{label}: raw disk image size {expected_size} is not a positive multiple of {BLOCK_SIZE}"
-        )
+    if expected_size <= 0:
+        raise BuildExecutionError(f"{label}: raw disk image size {expected_size} is not positive")
     image_hasher = hashlib.sha256()
     table_hasher = hashlib.sha256()
     done = 0
@@ -318,9 +325,13 @@ def _hash_raw_stream_to_vroot(
                     del mv
                     del buf[:full_len]
             if buf:
-                raise BuildExecutionError(
-                    f"{label}: trailing non-block-aligned bytes ({len(buf)})"
-                )
+                # Match the signed VROOT block count (ceil of the raw image
+                # size); the final partial block is hashed as its actual bytes.
+                digest = hashlib.sha256(bytes(buf)).digest()
+                out_fh.write(digest)
+                table_hasher.update(digest)
+                blocks += 1
+                buf.clear()
             out_fh.flush()
             os.fsync(out_fh.fileno())
         os.replace(tmp_name, out_path)
