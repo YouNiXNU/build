@@ -34,6 +34,10 @@ from .discovery import (
     sha256_file,
 )
 from .errors import BuildExecutionError, SchemaError, UniError
+from .legacy_builtin_patches import (
+    apply_builtin_unixnu_package_patches,
+    apply_builtin_unixnu_scripts_patches,
+)
 from .git_info import (
     build_isolated_git_env,
     compute_worktree_content_fingerprint,
@@ -775,8 +779,17 @@ def _assemble_package_legacy_tree(
         if not src_p.exists():
             raise BuildExecutionError(f"Package symlink_maps source missing: '{src_rel}' (for '{dest_rel}')")
         dest_p = _ensure_link_dest_within(legacy_tree, dest_rel, f"package.symlink_maps.{dest_rel}")
-        _safe_symlink(src_p, dest_p)
-        map_links += 1
+        if dest_rel == "package" and (src_p / "UniXNUPkg" / "Library" / "UniXNULib" / "Ui.c").is_file():
+            pkg_fp = compute_worktree_content_fingerprint(src_p)
+            if not (dest_p.is_dir() and not dest_p.is_symlink() and stamps.get("package") == pkg_fp):
+                copy_cow_tree(src_p, dest_p, workspace_top=top, label="package.symlink_maps:package")
+                stamps["package"] = pkg_fp
+                write_json_clean(stamps_p, stamps, top)
+            apply_builtin_unixnu_package_patches(dest_p)
+            cow_cloned.append("package")
+        else:
+            _safe_symlink(src_p, dest_p)
+            map_links += 1
 
     # Copy unixnu entrypoint as a real file so Path(__file__).resolve().parent stays inside legacy-tree/
     # (preventing feeds.update_submodules from traversing workspace legacy_root/.gitmodules); link data TOMLs.
@@ -814,6 +827,7 @@ def _assemble_package_legacy_tree(
         scripts_copied += _copy_scripts_overlay(
             up_scripts, legacy_tree / "scripts", top=top, owned_rel_files=owned_scripts
         )
+        apply_builtin_unixnu_scripts_patches(legacy_tree / "scripts")
     for ov_rel in adapter_cfg.get("script_overlays") or []:
         ov_dir = ensure_within_workspace(top / ov_rel, top, f"package.script_overlays:{ov_rel}")
         if not ov_dir.is_dir():

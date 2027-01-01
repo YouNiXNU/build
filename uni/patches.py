@@ -324,7 +324,14 @@ def copy_cow_tree(
     return method
 
 
-def _apply_patch_file(dest_dir: Path, patch_abs: Path, empty_home: Path) -> tuple[int, str]:
+def _apply_patch_file(
+    dest_dir: Path,
+    patch_abs: Path,
+    empty_home: Path,
+    *,
+    check: bool = False,
+    reverse: bool = False,
+) -> tuple[int, str]:
     """Apply a single patch file strictly inside dest_dir with full Git config/env isolation."""
     git_bin = shutil.which("git")
     patch_bin = shutil.which("patch")
@@ -347,6 +354,8 @@ def _apply_patch_file(dest_dir: Path, patch_abs: Path, empty_home: Path) -> tupl
                     "-c",
                     "apply.ignorewhitespace=no",
                     "apply",
+                    *(["--reverse"] if reverse else []),
+                    *(["--check"] if check else []),
                     "--whitespace=nowarn",
                     str(patch_abs),
                 ],
@@ -369,7 +378,15 @@ def _apply_patch_file(dest_dir: Path, patch_abs: Path, empty_home: Path) -> tupl
         patch_env["HOME"] = str(empty_home)
         try:
             proc = subprocess.run(
-                [patch_bin, "-p1", "--batch", "--forward", "--input", str(patch_abs)],
+                [
+                    patch_bin,
+                    "-p1",
+                    "--batch",
+                    "--reverse" if reverse else "--forward",
+                    *(["--dry-run", "--silent"] if check else []),
+                    "--input",
+                    str(patch_abs),
+                ],
                 cwd=str(dest_dir),
                 env=patch_env,
                 capture_output=True,

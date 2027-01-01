@@ -28,6 +28,7 @@ from .discovery import (
     sha256_file,
 )
 from .errors import BuildExecutionError, SchemaError, UniError
+from .legacy_builtin_patches import apply_builtin_unixnu_scripts_patches
 from .git_info import (
     build_isolated_git_env,
     compute_worktree_content_fingerprint,
@@ -1146,6 +1147,7 @@ def _assemble_legacy_tree(
     scripts_copied = _copy_scripts_overlay(
         scripts_root_abs, scripts_dst, top=top, owned_rel_files=owned_scripts
     )
+    apply_builtin_unixnu_scripts_patches(scripts_dst)
     for ov_rel in adapter_cfg.get("script_overlays", []):
         ov_abs = ensure_within_workspace(
             top / ov_rel, top, f"kernel.legacy_adapter.script_overlays:{ov_rel}"

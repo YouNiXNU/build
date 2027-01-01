@@ -26,7 +26,10 @@ from .discovery import (
     rel_posix,
     sha256_file,
 )
+import tempfile
+
 from .errors import BuildExecutionError, SchemaError, UniError
+from .legacy_builtin_patches import prepare_patched_adt_pipeline
 from .git_info import get_subprocess_timeout
 from .legacy_kernel import resolve_jobs
 from .legacy_package import extract_secret_variants, redact_secrets
@@ -359,17 +362,20 @@ def run_dtb(
                 }
                 sub_env = os.environ.copy()
                 sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-                sub_env["PYTHONPATH"] = str(pipeline_dir)
                 try:
-                    proc_adt = subprocess.run(
-                        [sys.executable, "-B", "-c", _SUBPROCESS_ADT_RUNNER],
-                        input=json.dumps(req_payload, allow_nan=False),
-                        env=sub_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout,
-                        check=False,
-                    )
+                    with tempfile.TemporaryDirectory(prefix="uni-adt-pipe-") as tmp_pipe:
+                        sub_env["PYTHONPATH"] = str(
+                            prepare_patched_adt_pipeline(pipeline_dir, Path(tmp_pipe))
+                        )
+                        proc_adt = subprocess.run(
+                            [sys.executable, "-B", "-c", _SUBPROCESS_ADT_RUNNER],
+                            input=json.dumps(req_payload, allow_nan=False),
+                            env=sub_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False,
+                        )
                 except subprocess.TimeoutExpired as exc:
                     raise BuildExecutionError(
                         f"m dtb failed: ADT generation timed out after {timeout}s"
