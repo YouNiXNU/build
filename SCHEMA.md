@@ -59,6 +59,7 @@ m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] <nothing
 | `--auto-login` / `--no-auto-login` | Toggle automatic login for `--user-stdin` accounts. |
 | `--boot-menu-timeout <SEC>` | Override DarwinBoot menu timeout in seconds (`>= 0`; defaults to `package.boot_menu_timeout`). |
 | `--boot-menu-theme <default\|oc-like>`, `UNIXNU_BOOT_MENU_THEME` | Select DarwinBoot menu theme (defaults to `package.boot_menu_theme`). |
+| `--usb-debug` / `--no-usb-debug`, `UNI_USB_DEBUG=1\|0` | Toggle opt-in USB debug console hooks in `m kernel` and payload boot-arg swap in `m package` (defaults to `usb_debug.default_enabled`, off by default). |
 | `--user-stdin` | Read `{"name", "password", "real_name"?}` JSON from `stdin` for `--init-data`. Never placed in `argv`, env, logs, manifests, or temp files. Prime `sudo` separately (`sudo -S -p '' -v`) before piping JSON. |
 | `--dry-run`, `UNI_LEGACY_PACKAGE_DRY_RUN=1` | Plan and validate `m package` offline without `sudo` or source mutation, writing `out/.../package/logs/package-plan.json`. |
 
@@ -316,3 +317,19 @@ manifest_header_rel = "scripts/policies/<os_profile>/OS/manifest.header.bin"
 - **Key-independent VerifiedRoot hash tables**: For each entry in `objects`, `uni-legacy-userdata` resolves the decrypted IPSW disk image (reusing cached plain `.dmg` + `.dmg.json` + `.dmg.aea.json` sidecars under shared `out/ipsw/`), computes per-4KiB-block SHA-256 `hashes.bin`, and verifies `image_sha256 == manifest.header.bin[56:88]` and `sha256(hashes.bin) == manifest.header.bin[88:120]` without private keys or policy re-signing.
 - **CLI flags (`m userdata`)**: `--partition-gib <N>`, `--compress` / `--no-compress` (`zstd -T0 -3 --sparse`), `--delete-aea-after` (deletes `.dmg.aea` after `.dmg` + `.dmg.json` + `.dmg.aea.json` verification while preserving `.json` sidecars), `--delete-decrypted-after`, `--dry-run`, and `-j <N>`.
 - **Published outputs (`out/<product>-<release>/<ns>__<name>/userdata/`)**: `userdata-root.img`, `userdata-root.img.zst` (when compressed), sanitized `userdata-root.json` (including `max_data_gib` partition budget), `SHA256SUMS`, and `logs/userdata-plan.json`.
+
+---
+
+## Opt-In USB Debug Schema (`[usb_debug]` / `[product.releases.<rel>.usb_debug]`)
+
+Optional `[usb_debug]` tables configure opt-in USB debug console hooks (`--usb-debug` / `UNI_USB_DEBUG=1`, default off). When disabled, no kernel patches, extra CFLAGS, archive builds, or payload boot-arg swaps run.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `default_enabled` | bool | Default toggle state (default `false`). |
+| `src_rel`, `include_rel` | rel path | External USB debug source repo path and header subdir (default `include`). |
+| `patches` | list of rel path | Patches applied to isolated `legacy-tree/.cache/xnu-work` when enabled. |
+| `tree_patches` | table | `<legacy_tree_dest_rel> = ["<patch_rel>", ...]` CoW-applied inside `legacy-tree/` only when enabled. |
+| `extra_cflags` | list of string | Extra compiler flags injected into `XNU_EXTRA_CFLAGS` (default `["-DXNU_QCOM_USB_DEBUG=1"]`; `-I<src>/<include_rel>` appended while preserving existing/default flags). |
+| `archive_script`, `glue_source`, `compile_record_rel`, `archive_output` | rel path | Archive builder script (invoked between `bootstrap` and `link_command`), optional glue source, clang compile-record path, and output archive appended via `-Wl,-force_load` to `XNU_EXTRA_LD_ARCHIVES`. |
+| `boot_arg_remove`, `boot_arg_add`, `max_cmdline_bytes` | list / pos int | Payload boot arguments removed/added in staged `legacy-device/board.toml` when enabled (enforcing strict `< max_cmdline_bytes`, default `1000`, and rejecting remaining conflicting keys). |

@@ -63,6 +63,7 @@ from uni.legacy_kernel import (  # noqa: E402
 )
 from uni.legacy_package import (  # noqa: E402
     _build_package_env,
+    _patch_board_toml_kernel_args,
     _patch_board_toml_payload_timeout,
     _prepare_uefi_clang_bin,
     _strip_firmware_submodules_in_board_toml,
@@ -4437,6 +4438,409 @@ drivers = ["external/drivers"]
             b_toml.write_text(orig_b, encoding="utf-8")
             shutil.rmtree(dev_dir / "patches" / "coredrv", ignore_errors=True)
             drv_src.write_text("// drv\n", encoding="utf-8")
+
+    def test_34_usb_debug_schema_kernel_hooks_and_package_boot_args(self) -> None:
+        import tomllib
+
+        self._setup_mock_legacy_fixture()
+        dev_dir = self.top / "device" / "acme" / "beta"
+        b_toml = dev_dir / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+        defcfg_p = dev_dir / "configs" / "beta_defconfig"
+        orig_defcfg = defcfg_p.read_text(encoding="utf-8")
+        ext_up = self.top / "external" / "upstream"
+        ext_dev = self.top / "external" / "dev_overlay"
+
+        # 1. Schema rejects unknown keys, secret keys, non-positive max_cmdline_bytes, escaping paths
+        try:
+            for bad_ud in (
+                '[usb_debug]\nunknown_key = 1\n',
+                '[usb_debug]\nsecret_token = "x"\n',
+                '[usb_debug]\nmax_cmdline_bytes = 0\n',
+                '[usb_debug]\nsrc_rel = "../outside"\n',
+                '[usb_debug]\npatches = ["../escape.patch"]\n',
+            ):
+                b_toml.write_text(
+                    'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n' + bad_ud,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SchemaError, msg=f"Should reject {bad_ud}"):
+                    resolve_target(self.top, "uni_beta-os_v2-reference")
+
+            # 2. Direct _patch_board_toml_kernel_args tests: swap, conflict rejection, cmdline cap
+            sample_board = (
+                'schema_version = 2\n'
+                '[board]\nname = "beta"\nos_profile = "os_v2"\n'
+                '[kernel]\ndefconfig = "beta_defconfig"\n'
+                '["os_overrides"."os_v2"."payload"]\n'
+                '"timeout" = 10\n'
+                '"kernel_args" = ["debug=0x14e", "usb=1", "log=1"]\n'
+                '["os_overrides"."os_v2"."payload"."install"]\n'
+                '"confirm_args" = ["data-reset=1"]\n'
+            )
+            patched_b, ksum = _patch_board_toml_kernel_args(
+                sample_board,
+                boot_arg_remove=["usb=1"],
+                boot_arg_add=["qcom-usb-debug=1"],
+                max_cmdline_bytes=1000,
+            )
+            parsed_b = tomllib.loads(patched_b)
+            ov_args = parsed_b["os_overrides"]["os_v2"]["payload"]["kernel_args"]
+            self.assertNotIn("usb=1", ov_args)
+            self.assertIn("qcom-usb-debug=1", ov_args)
+            self.assertIn("os_overrides.os_v2.payload", ksum)
+
+            # Conflict rejection: remaining usb=2 when boot_arg_remove=['usb=1']
+            conflict_board = sample_board.replace('"usb=1"', '"usb=1", "usb=2"')
+            with self.assertRaises(BuildExecutionError) as cm_conf:
+                _patch_board_toml_kernel_args(
+                    conflict_board,
+                    boot_arg_remove=["usb=1"],
+                    boot_arg_add=["qcom-usb-debug=1"],
+                )
+            self.assertIn("Conflicting boot argument", str(cm_conf.exception))
+
+            # Cmdline byte cap enforced including install.confirm_args
+            with self.assertRaises(BuildExecutionError) as cm_cap:
+                _patch_board_toml_kernel_args(
+                    sample_board,
+                    boot_arg_remove=["usb=1"],
+                    boot_arg_add=["qcom-usb-debug=1"],
+                    max_cmdline_bytes=40,
+                )
+            self.assertIn("cmdline cap", str(cm_cap.exception))
+
+            # String-aware bracket scanning handles ']' inside quoted args, and inline-table form fails closed
+            bracket_board = (
+                'schema_version = 2\n'
+                '[board]\nname = "beta"\nos_profile = "os_v2"\n'
+                '["os_overrides"."os_v2"."payload"]\n'
+                '"kernel_args" = [\n'
+                '  "foo=[bar]",\n'
+                '  "usb=1",\n'
+                ']\n'
+            )
+            patched_br, _ = _patch_board_toml_kernel_args(
+                bracket_board,
+                boot_arg_remove=["usb=1"],
+                boot_arg_add=["qcom-usb-debug=1"],
+            )
+            self.assertEqual(
+                tomllib.loads(patched_br)["os_overrides"]["os_v2"]["payload"]["kernel_args"],
+                ["foo=[bar]", "qcom-usb-debug=1"],
+            )
+            inline_board = 'schema_version = 2\npayload = { kernel_args = ["usb=1"] }\n'
+            with self.assertRaises(BuildExecutionError):
+                _patch_board_toml_kernel_args(
+                    inline_board,
+                    boot_arg_remove=["usb=1"],
+                    boot_arg_add=["qcom-usb-debug=1"],
+                )
+
+            # 3. Full kernel + package test: default-OFF no-op, opt-in ON hooks + archive + LD preservation + ON->OFF clean revert
+            usb_src = self.top / "external" / "drivers" / "UsbDebugSrc"
+            (usb_src / "include").mkdir(parents=True, exist_ok=True)
+            (usb_src / "include" / "usb_dbg.h").write_text("#define USB_DBG 1\n", encoding="utf-8")
+
+            # Add symlink_maps target for tree_patches (simulating kits/<board>/UsbProbe.cpp)
+            pkg_src_dir = self.top / "external" / "dev_pkg_dir"
+            pkg_src_dir.mkdir(parents=True, exist_ok=True)
+            probe_cpp = pkg_src_dir / "UsbProbe.cpp"
+            orig_probe = "void probe() {\n    start();\n}\n"
+            probe_cpp.write_text(orig_probe, encoding="utf-8")
+
+            # Create XNU patch + tree patch + glue + archive_script under device dir
+            updir = dev_dir / "patches" / "usb-debug"
+            updir.mkdir(parents=True, exist_ok=True)
+            xnu_patch = updir / "0001-xnu-usb-debug.patch"
+            # Target an existing file in mock kernel_common (check README / Makefile)
+            kcommon_file = self.top / "kernel" / "common" / "Makefile"
+            orig_kmake = kcommon_file.read_text(encoding="utf-8") if kcommon_file.is_file() else "all:\n\t@true\n"
+            if not kcommon_file.is_file():
+                kcommon_file.write_text(orig_kmake, encoding="utf-8")
+            klines = orig_kmake.splitlines()
+            ctx_lines = "".join(f" {ln}\n" for ln in klines)
+            xnu_patch.write_text(
+                f"--- a/Makefile\n"
+                f"+++ b/Makefile\n"
+                f"@@ -1,{len(klines)} +1,{len(klines) + 1} @@\n"
+                f"{ctx_lines}"
+                f"+# USB_DEBUG_PATCHED\n",
+                encoding="utf-8",
+            )
+            tree_patch = updir / "0001-probe-guard.patch"
+            tree_patch.write_text(
+                "--- a/UsbProbe.cpp\n"
+                "+++ b/UsbProbe.cpp\n"
+                "@@ -1,3 +1,4 @@\n"
+                " void probe() {\n"
+                "+    if (usb_debug_on) return;\n"
+                "     start();\n"
+                " }\n",
+                encoding="utf-8",
+            )
+            glue_c = updir / "UsbDebugGlue.c"
+            glue_c.write_text("int usb_debug_glue(void) { return 0; }\n", encoding="utf-8")
+
+            archive_script = updir / "build-usb-debug.py"
+            archive_script.write_text(
+                """#!/usr/bin/env python3
+import argparse, json, os, pathlib
+p = argparse.ArgumentParser()
+p.add_argument("--src", required=True)
+p.add_argument("--compile-record")
+p.add_argument("--output", required=True)
+p.add_argument("--glue")
+args = p.parse_args()
+assert os.environ.get("UNI_USB_DEBUG") == "1"
+assert pathlib.Path(args.src).is_dir()
+if args.compile_record:
+    assert pathlib.Path(args.compile_record).is_file()
+if args.glue:
+    assert pathlib.Path(args.glue).is_file()
+out = pathlib.Path(args.output)
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_bytes(b"!<arch>\\nUSBDEBUGARCHIVE")
+""",
+                encoding="utf-8",
+            )
+
+            # Mock legacy link script with EXTRA_CFLAGS=${XNU_EXTRA_CFLAGS:-...} fallback and env recording
+            link_capture = self.top / "out" / "usb_debug_link_capture.json"
+            (ext_up / "scripts" / "mock-xnu-usb.sh").write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+EXTRA_CFLAGS=${{XNU_EXTRA_CFLAGS:--Wno-reserved-identifier -Wno-ms-bitfield-padding}}
+mkdir -p build/xnu/ios-obj/pexpert build/obj
+if [ "${{XNU_BOOTSTRAP:-0}}" = "1" ]; then
+  printf '{{"cmd":"clang"}}' > build/xnu/ios-obj/pexpert/pe_kprintf.o.json
+  exit 0
+fi
+python3 - "$EXTRA_CFLAGS" "${{XNU_EXTRA_LD_ARCHIVES:-}}" <<'PY'
+import json, pathlib, sys
+pathlib.Path({str(link_capture)!r}).write_text(
+    json.dumps({{"extra_cflags": sys.argv[1], "ld_archives": sys.argv[2]}}) + "\\n",
+    encoding="utf-8",
+)
+PY
+printf 'MOCKKERNEL' > build/obj/mach.unstripped
+""",
+                encoding="utf-8",
+            )
+            (ext_up / "scripts" / "mock-xnu-usb.sh").chmod(0o755)
+
+            defcfg_p.write_text(
+                'CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/base/libBaseStorage.a"\n'
+                'CONFIG_XNU_BUILD_ARCHIVES=n\n',
+                encoding="utf-8",
+            )
+
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+bootstrap_command = ["bash", "scripts/mock-xnu-usb.sh"]
+bootstrap_env = { XNU_BOOTSTRAP = "1" }
+bootstrap_required_outputs = ["build/xnu/ios-obj/pexpert/pe_kprintf.o.json"]
+link_command = ["bash", "scripts/mock-xnu-usb.sh"]
+raw_kernel_output = "build/obj/mach.unstripped"
+prelink_enabled = false
+[kernel.legacy_adapter.symlink_maps]
+"kits/board" = "external/dev_pkg_dir"
+[usb_debug]
+default_enabled = false
+src_rel = "external/drivers/UsbDebugSrc"
+include_rel = "include"
+patches = ["patches/usb-debug/0001-xnu-usb-debug.patch"]
+extra_cflags = ["-DXNU_QCOM_USB_DEBUG=1"]
+archive_script = "patches/usb-debug/build-usb-debug.py"
+glue_source = "patches/usb-debug/UsbDebugGlue.c"
+compile_record_rel = "build/xnu/ios-obj/pexpert/pe_kprintf.o.json"
+archive_output = "build/qcom-usb-debug/libQcomXnuUsbDebug.a"
+boot_arg_remove = ["usb=1"]
+boot_arg_add = ["qcom-usb-debug=1"]
+max_cmdline_bytes = 1000
+[usb_debug.tree_patches]
+"kits/board" = ["patches/usb-debug/0001-probe-guard.patch"]
+""",
+                encoding="utf-8",
+            )
+
+            # 3a. Default OFF: zero patches, kits/board stays symlink, XNU_EXTRA_CFLAGS/LD_ARCHIVES unchanged
+            r_u = resolve_target(self.top, "uni_beta-os_v2-reference")
+            run_kernel_prep(r_u)
+            eff_u = self.top / run_nothing(r_u)["effective_config"]
+            res_off = run_legacy_adapter(
+                top=self.top,
+                effective_config_path=eff_u,
+                kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                no_color=True,
+                quiet=True,
+            )
+            self.assertFalse(res_off["usb_debug_enabled"])
+            ltree = r_u.out_dir_abs / "kernel" / "legacy-tree"
+            self.assertTrue((ltree / "kits" / "board").is_symlink())
+            self.assertNotIn("USB_DEBUG_PATCHED", (ltree / ".cache" / "xnu-work" / "Makefile").read_text(encoding="utf-8"))
+            cap_off = json.loads(link_capture.read_text(encoding="utf-8"))
+            self.assertNotIn("XNU_QCOM_USB_DEBUG", cap_off["extra_cflags"])
+            self.assertIn("libBaseStorage.a", cap_off["ld_archives"])
+            self.assertNotIn("libQcomXnuUsbDebug.a", cap_off["ld_archives"])
+            fp_off = res_off["legacy_build_fingerprint"]
+
+            # 3b. Opt-in ON: patches xnu-work + CoW kits/board, preserves default CFLAGS + libBaseStorage.a, builds & force-loads archive
+            res_on = run_legacy_adapter(
+                top=self.top,
+                effective_config_path=eff_u,
+                kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                usb_debug=True,
+                no_color=True,
+                quiet=True,
+            )
+            self.assertTrue(res_on["usb_debug_enabled"])
+            self.assertNotEqual(res_on["legacy_build_fingerprint"], fp_off)
+            # Include include_rel and compile_record_rel in usb_debug fingerprint payload
+            self.assertEqual(res_on["usb_debug"]["include_rel"], "include")
+            self.assertEqual(
+                res_on["usb_debug"]["compile_record_rel"],
+                "build/xnu/ios-obj/pexpert/pe_kprintf.o.json",
+            )
+            self.assertFalse((ltree / "kits" / "board").is_symlink())
+            self.assertIn("if (usb_debug_on) return;", (ltree / "kits" / "board" / "UsbProbe.cpp").read_text(encoding="utf-8"))
+            self.assertIn("USB_DEBUG_PATCHED", (ltree / ".cache" / "xnu-work" / "Makefile").read_text(encoding="utf-8"))
+            # Source repos untouched!
+            self.assertEqual(probe_cpp.read_text(encoding="utf-8"), orig_probe)
+            self.assertNotIn("USB_DEBUG_PATCHED", (r_u.out_dir_abs / "kernel" / "src" / "Makefile").read_text(encoding="utf-8"))
+            cap_on = json.loads(link_capture.read_text(encoding="utf-8"))
+            self.assertIn("-Wno-reserved-identifier", cap_on["extra_cflags"])
+            self.assertIn("-DXNU_QCOM_USB_DEBUG=1", cap_on["extra_cflags"])
+            self.assertIn(f"-I{usb_src / 'include'}", cap_on["extra_cflags"])
+            self.assertIn("libBaseStorage.a", cap_on["ld_archives"])
+            self.assertIn("-Wl,-force_load,", cap_on["ld_archives"])
+            self.assertIn("libQcomXnuUsbDebug.a", cap_on["ld_archives"])
+
+            # 3c. Toggling ON -> OFF restores clean unpatched xnu-work, restores symlink, and invalidates fingerprint
+            res_off2 = run_legacy_adapter(
+                top=self.top,
+                effective_config_path=eff_u,
+                kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                usb_debug=False,
+                no_color=True,
+                quiet=True,
+            )
+            self.assertEqual(res_off2["legacy_build_fingerprint"], fp_off)
+            self.assertTrue((ltree / "kits" / "board").is_symlink())
+            self.assertNotIn("USB_DEBUG_PATCHED", (ltree / ".cache" / "xnu-work" / "Makefile").read_text(encoding="utf-8"))
+
+            # 3d. Symlink escape inside usb_debug.src_rel + symlinked archive_output / compile_record_rel rejected loudly
+            escape_link = usb_src / "escape_link"
+            escape_link.symlink_to("/etc/hosts")
+            try:
+                with self.assertRaises(UniError):
+                    run_legacy_adapter(
+                        top=self.top,
+                        effective_config_path=eff_u,
+                        kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                        kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                        kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                        usb_debug=True,
+                        no_color=True,
+                        quiet=True,
+                    )
+            finally:
+                escape_link.unlink(missing_ok=True)
+
+            arch_p = ltree / "build" / "qcom-usb-debug" / "libQcomXnuUsbDebug.a"
+            arch_p.unlink(missing_ok=True)
+            arch_p.symlink_to(self.top / "README_NONEXISTENT")
+            try:
+                with self.assertRaises(BuildExecutionError):
+                    run_legacy_adapter(
+                        top=self.top,
+                        effective_config_path=eff_u,
+                        kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                        kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                        kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                        usb_debug=True,
+                        dry_run=True,
+                        no_color=True,
+                        quiet=True,
+                    )
+            finally:
+                arch_p.unlink(missing_ok=True)
+
+            crec_p = ltree / "build" / "xnu" / "ios-obj" / "pexpert" / "pe_kprintf.o.json"
+            crec_p.parent.mkdir(parents=True, exist_ok=True)
+            crec_p.unlink(missing_ok=True)
+            crec_p.symlink_to("/etc/hosts")
+            try:
+                with self.assertRaises(BuildExecutionError):
+                    run_legacy_adapter(
+                        top=self.top,
+                        effective_config_path=eff_u,
+                        kernel_src=r_u.out_dir_abs / "kernel" / "src",
+                        kernel_obj=r_u.out_dir_abs / "kernel" / "obj",
+                        kernel_logs=r_u.out_dir_abs / "kernel" / "logs",
+                        usb_debug=True,
+                        dry_run=True,
+                        no_color=True,
+                        quiet=True,
+                    )
+            finally:
+                crec_p.unlink(missing_ok=True)
+
+            # 3e. Package dry_run validates usb_debug kernel_args conflicts read-only without staging writes
+            (ext_dev / "board.toml").write_text(conflict_board, encoding="utf-8")
+            b_toml.write_text(
+                """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[package]
+tool_entry = "build/bin/uni-legacy-package"
+legacy_root = "external/upstream"
+device_dir_rel = "external/dev_overlay"
+os_arg = "os_v2"
+[usb_debug]
+default_enabled = false
+boot_arg_remove = ["usb=1"]
+boot_arg_add = ["qcom-usb-debug=1"]
+""",
+                encoding="utf-8",
+            )
+            try:
+                r_pdry = resolve_target(self.top, "uni_beta-os_v2-reference")
+                eff_pdry = self.top / run_nothing(r_pdry)["effective_config"]
+                with self.assertRaises(BuildExecutionError) as cm_pdry:
+                    run_legacy_package_build(
+                        top=self.top,
+                        out_dir=r_pdry.out_dir_abs,
+                        effective_config_path=eff_pdry,
+                        dry_run=True,
+                        usb_debug=True,
+                        logger=Logger(no_color=True, quiet=True),
+                    )
+                self.assertIn("Conflicting boot argument", str(cm_pdry.exception))
+                self.assertFalse((r_pdry.out_dir_abs / "package" / "legacy-device" / "board.toml").exists())
+            finally:
+                (ext_dev / "board.toml").unlink(missing_ok=True)
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            (dev_dir / "configs" / "beta_defconfig").write_text(orig_defcfg, encoding="utf-8")
+            shutil.rmtree(dev_dir / "patches" / "usb-debug", ignore_errors=True)
+            shutil.rmtree(self.top / "external" / "drivers" / "UsbDebugSrc", ignore_errors=True)
+            shutil.rmtree(self.top / "external" / "dev_pkg_dir", ignore_errors=True)
+            (ext_up / "scripts" / "mock-xnu-usb.sh").unlink(missing_ok=True)
+            (self.top / "out" / "usb_debug_link_capture.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

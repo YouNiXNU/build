@@ -552,6 +552,29 @@ def _merge_userdata(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, 
     return merged
 
 
+def _merge_usb_debug(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Merge declarative [usb_debug] tables: tree_patches merges by key, scalars/lists override."""
+    merged: dict[str, Any] = {}
+    for k, v in base.items():
+        if isinstance(v, dict):
+            merged[k] = {dk: list(dv) if isinstance(dv, list) else dv for dk, dv in v.items()}
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    for k, v in overlay.items():
+        if k == "tree_patches" and isinstance(v, dict):
+            cur = {dk: list(dv) if isinstance(dv, list) else dv for dk, dv in (merged.get(k) or {}).items()}
+            for dk, dv in v.items():
+                cur[dk] = list(dv)
+            merged[k] = cur
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def _default_required_tools(capabilities: dict[str, Any]) -> list[str]:
     by_os = capabilities["kernel"].get("required_tools_by_os") or {}
     host_key = "darwin" if sys.platform == "darwin" else ("linux" if sys.platform.startswith("linux") else sys.platform)
@@ -719,6 +742,10 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
     if userdata_cfg:
         record_scalar("userdata", device.board_file)
 
+    usb_debug_cfg: dict[str, Any] = _merge_usb_debug({}, device.board_cfg.get("usb_debug") or {})
+    if usb_debug_cfg:
+        record_scalar("usb_debug", device.board_file)
+
     dts_path: str | None = b_dtb["dts"] or hw_sec.get("dts_entry")
     if dts_path is not None:
         record_scalar("dtb.dts", device.board_file if b_dtb["dts"] else device.device_file)
@@ -824,7 +851,7 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         nonlocal defconfig, config_fragments, components_items, archive_order
         nonlocal boot_args, text_fixups, make_args, extra_cflags
         nonlocal arm64_link_addr, arm64_plkseg_addr, large_memory_define, driverkit_tag, trustcache_tag
-        nonlocal kernel_configuration, embedded_components, prelink_cfg, package_cfg, userdata_cfg
+        nonlocal kernel_configuration, embedded_components, prelink_cfg, package_cfg, userdata_cfg, usb_debug_cfg
         nonlocal kernel_build_entry, legacy_adapter
         nonlocal patch_series_rel, soc_patch_series_rel, os_patch_series_rel, patch_series_list
         nonlocal dts_path, dtb_include_dirs, adt_tool, adt_pipeline, adt_config, adt_args
@@ -928,6 +955,9 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         if layer.get("userdata"):
             userdata_cfg = _merge_userdata(userdata_cfg, layer["userdata"])
             record_scalar("userdata", src)
+        if layer.get("usb_debug"):
+            usb_debug_cfg = _merge_usb_debug(usb_debug_cfg, layer["usb_debug"])
+            record_scalar("usb_debug", src)
         if layer.get("baseline") is not None:
             baseline_hint = layer["baseline"]
             record_scalar("verification.baseline", src)
@@ -1250,6 +1280,25 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
                         )
                         participating_paths.append(rel_posix(child_res, top))
 
+    if usb_debug_cfg:
+        for rel_k in ("src_rel", "archive_script", "glue_source"):
+            rel_v = usb_debug_cfg.get(rel_k)
+            if rel_v:
+                found_u = _resolve_existing_path(top, device.device_dir, rel_v, f"usb_debug.{rel_k}")
+                if found_u is not None:
+                    participating_paths.append(rel_posix(found_u, top))
+        for p_rel in usb_debug_cfg.get("patches") or []:
+            found_p = _resolve_existing_path(top, device.device_dir, p_rel, f"usb_debug.patches:{p_rel}")
+            if found_p is not None:
+                participating_paths.append(rel_posix(found_p, top))
+        for dest_k, patch_rels in (usb_debug_cfg.get("tree_patches") or {}).items():
+            for p_rel in patch_rels:
+                found_p = _resolve_existing_path(
+                    top, device.device_dir, p_rel, f"usb_debug.tree_patches.{dest_k}:{p_rel}"
+                )
+                if found_p is not None:
+                    participating_paths.append(rel_posix(found_p, top))
+
     # Resolve declared patch series in exact declared order
     patches: list[ResolvedPatch] = []
     xnu_gen = os_profile.config["os"]["xnu_generation"]
@@ -1412,6 +1461,7 @@ def resolve_target(top: Path, target_str: str) -> ResolvedTarget:
         "prelink": prelink_cfg,
         "package": package_cfg,
         "userdata": userdata_cfg,
+        "usb_debug": usb_debug_cfg,
         "tuning": {
             "params": tuning_params,
         },

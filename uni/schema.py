@@ -1142,10 +1142,84 @@ def _validate_userdata(tbl: Any, source_label: str, prefix: str) -> dict[str, An
     return out
 
 
+def _validate_usb_debug(tbl: Any, source_label: str, prefix: str) -> dict[str, Any]:
+    _check_keys(
+        tbl,
+        {
+            "default_enabled",
+            "src_rel",
+            "include_rel",
+            "patches",
+            "tree_patches",
+            "extra_cflags",
+            "archive_script",
+            "glue_source",
+            "compile_record_rel",
+            "archive_output",
+            "boot_arg_remove",
+            "boot_arg_add",
+            "max_cmdline_bytes",
+        },
+        set(),
+        source_label,
+        prefix,
+    )
+    _reject_secret_keys(tbl, source_label, prefix)
+    out: dict[str, Any] = {}
+    if "default_enabled" in tbl:
+        out["default_enabled"] = _expect_bool(
+            tbl["default_enabled"], source_label, f"{prefix}.default_enabled"
+        )
+    for k in (
+        "src_rel",
+        "include_rel",
+        "archive_script",
+        "glue_source",
+        "compile_record_rel",
+        "archive_output",
+    ):
+        if k in tbl:
+            out[k] = _expect_rel_path(tbl[k], source_label, f"{prefix}.{k}")
+    if "patches" in tbl:
+        out["patches"] = _expect_str_list(
+            tbl["patches"], source_label, f"{prefix}.patches", rel_paths=True
+        )
+    if "tree_patches" in tbl:
+        raw_tp = tbl["tree_patches"]
+        if not isinstance(raw_tp, dict):
+            raise SchemaError(f"{source_label}: '{prefix}.tree_patches' must be a table")
+        tp_out: dict[str, list[str]] = {}
+        for dest_k, patch_list in raw_tp.items():
+            dk = _expect_rel_path(dest_k, source_label, f"{prefix}.tree_patches")
+            tp_out[dk] = _expect_str_list(
+                patch_list, source_label, f"{prefix}.tree_patches.{dk}", rel_paths=True
+            )
+        out["tree_patches"] = tp_out
+    for k in ("extra_cflags", "boot_arg_remove", "boot_arg_add"):
+        if k in tbl:
+            out[k] = _expect_str_list(tbl[k], source_label, f"{prefix}.{k}")
+    if "max_cmdline_bytes" in tbl:
+        out["max_cmdline_bytes"] = _expect_int(
+            tbl["max_cmdline_bytes"], source_label, f"{prefix}.max_cmdline_bytes", positive=True
+        )
+    return out
+
+
 def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, Any]:
     _check_keys(
         data,
-        {"schema_version", "board", "kernel", "dtb", "components", "prelink", "package", "userdata", "vars"},
+        {
+            "schema_version",
+            "board",
+            "kernel",
+            "dtb",
+            "components",
+            "prelink",
+            "package",
+            "userdata",
+            "usb_debug",
+            "vars",
+        },
         {"schema_version", "board"},
         source_label,
     )
@@ -1301,6 +1375,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
     prelink_out = _validate_prelink(data["prelink"], source_label, "prelink") if "prelink" in data else {}
     package_out = _validate_package(data["package"], source_label, "package") if "package" in data else {}
     userdata_out = _validate_userdata(data["userdata"], source_label, "userdata") if "userdata" in data else {}
+    usb_debug_out = _validate_usb_debug(data["usb_debug"], source_label, "usb_debug") if "usb_debug" in data else {}
     vars_out = _expect_scalar_map(data["vars"], source_label, "vars", forbid_reserved_vars=True) if "vars" in data else {}
 
     return {
@@ -1312,6 +1387,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
         "prelink": prelink_out,
         "package": package_out,
         "userdata": userdata_out,
+        "usb_debug": usb_debug_out,
         "vars": vars_out,
     }
 
@@ -1355,6 +1431,7 @@ def _validate_release_override(
             "prelink",
             "package",
             "userdata",
+            "usb_debug",
             "baseline",
             "vars",
         },
@@ -1431,6 +1508,8 @@ def _validate_release_override(
         out["package"] = _validate_package(tbl["package"], source_label, f"{prefix}.package")
     if "userdata" in tbl:
         out["userdata"] = _validate_userdata(tbl["userdata"], source_label, f"{prefix}.userdata")
+    if "usb_debug" in tbl:
+        out["usb_debug"] = _validate_usb_debug(tbl["usb_debug"], source_label, f"{prefix}.usb_debug")
     if "baseline" in tbl:
         out["baseline"] = _expect_rel_path(tbl["baseline"], source_label, f"{prefix}.baseline")
     if "vars" in tbl:
@@ -1491,6 +1570,7 @@ def validate_products(
                 "prelink",
                 "package",
                 "userdata",
+                "usb_debug",
                 "baseline",
                 "vars",
                 "releases",
@@ -1577,6 +1657,7 @@ def validate_products(
                 "prelink": _validate_prelink(prod["prelink"], source_label, f"{prefix}.prelink") if "prelink" in prod else {},
                 "package": _validate_package(prod["package"], source_label, f"{prefix}.package") if "package" in prod else {},
                 "userdata": _validate_userdata(prod["userdata"], source_label, f"{prefix}.userdata") if "userdata" in prod else {},
+                "usb_debug": _validate_usb_debug(prod["usb_debug"], source_label, f"{prefix}.usb_debug") if "usb_debug" in prod else {},
                 "baseline": _expect_rel_path(prod["baseline"], source_label, f"{prefix}.baseline") if "baseline" in prod else None,
                 "vars": _expect_scalar_map(prod["vars"], source_label, f"{prefix}.vars", forbid_reserved_vars=True) if "vars" in prod else {},
                 "releases": releases_out,

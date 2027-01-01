@@ -57,6 +57,7 @@ from .legacy_kernel import (
     parse_kconfig_file,
     parse_strict_positive_int,
     resolve_jobs,
+    resolve_usb_debug_enabled,
 )
 from .log import Logger, extract_failure_block
 from .patches import copy_cow_tree, validate_tree_symlinks_within_workspace
@@ -449,6 +450,170 @@ def _patch_board_toml_payload_timeout(text: str, timeout_s: int) -> str:
     return patched
 
 
+def _patch_board_toml_kernel_args(
+    text: str,
+    *,
+    boot_arg_remove: list[str],
+    boot_arg_add: list[str],
+    max_cmdline_bytes: int = 1000,
+) -> tuple[str, dict[str, list[str]]]:
+    """Swap boot_arg_remove -> boot_arg_add inside staged board.toml payload kernel_args.
+
+    Enforces strict cmdline byte limit (< max_cmdline_bytes, including install.confirm_args)
+    and rejects any remaining boot argument whose key conflicts with boot_arg_remove.
+    """
+    import tomllib
+
+    data = tomllib.loads(text)
+    remove_exact = set(boot_arg_remove)
+    remove_bare_keys = {tok for tok in boot_arg_remove if "=" not in tok}
+    remove_keys = {tok.split("=", 1)[0] for tok in boot_arg_remove}
+    add_keys = {tok.split("=", 1)[0] for tok in boot_arg_add}
+
+    for tok in boot_arg_add:
+        if tok in remove_exact:
+            raise BuildExecutionError(
+                f"usb_debug boot_arg_add '{tok}' conflicts with boot_arg_remove"
+            )
+
+    def _transform_args(
+        orig_args: list[Any], confirm_args: list[Any], section_label: str
+    ) -> list[str]:
+        updated: list[str] = []
+        for raw_item in orig_args:
+            item = str(raw_item)
+            key = item.split("=", 1)[0]
+            if item in remove_exact or key in remove_bare_keys:
+                continue
+            updated.append(item)
+
+        for item in updated:
+            key = item.split("=", 1)[0]
+            if key in remove_keys and key not in add_keys:
+                raise BuildExecutionError(
+                    f"Conflicting boot argument '{item}' remains in {section_label}.kernel_args "
+                    f"after usb_debug boot_arg_remove"
+                )
+
+        for add_tok in boot_arg_add:
+            ak = add_tok.split("=", 1)[0]
+            updated = [x for x in updated if x.split("=", 1)[0] != ak]
+            updated.append(add_tok)
+
+        base_line = " ".join(updated)
+        if len(base_line.encode("utf-8")) >= max_cmdline_bytes:
+            raise BuildExecutionError(
+                f"usb_debug {section_label}.kernel_args exceeds cmdline cap: "
+                f"{len(base_line.encode('utf-8'))} B >= {max_cmdline_bytes} B"
+            )
+        for extra_c in confirm_args:
+            full_line = f"{base_line} {extra_c}".strip()
+            if len(full_line.encode("utf-8")) >= max_cmdline_bytes:
+                raise BuildExecutionError(
+                    f"usb_debug {section_label}.kernel_args + install.confirm_args exceeds cmdline cap: "
+                    f"{len(full_line.encode('utf-8'))} B >= {max_cmdline_bytes} B"
+                )
+        return updated
+
+    section_replacements: dict[tuple[str, ...], list[str]] = {}
+    base_payload = data.get("payload")
+    if isinstance(base_payload, dict) and isinstance(base_payload.get("kernel_args"), list):
+        cargs = (base_payload.get("install") or {}).get("confirm_args") or []
+        section_replacements[("payload",)] = _transform_args(
+            base_payload["kernel_args"], cargs, "[payload]"
+        )
+    os_ov = data.get("os_overrides")
+    if isinstance(os_ov, dict):
+        for prof_name, prof_tbl in sorted(os_ov.items()):
+            if not isinstance(prof_tbl, dict):
+                continue
+            ov_payload = prof_tbl.get("payload")
+            if isinstance(ov_payload, dict) and isinstance(ov_payload.get("kernel_args"), list):
+                cargs = (ov_payload.get("install") or {}).get("confirm_args") or []
+                section_replacements[("os_overrides", prof_name, "payload")] = _transform_args(
+                    ov_payload["kernel_args"], cargs, f"[os_overrides.{prof_name}.payload]"
+                )
+
+    if not section_replacements:
+        return text, {}
+
+    def _toml_bracket_delta(fragment: str) -> int:
+        delta = 0
+        in_str: str | None = None
+        escaped = False
+        for ch in fragment:
+            if in_str is not None:
+                if in_str == '"' and escaped:
+                    escaped = False
+                    continue
+                if in_str == '"' and ch == "\\":
+                    escaped = True
+                    continue
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch == "#":
+                break
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "[":
+                delta += 1
+            elif ch == "]":
+                delta -= 1
+        return delta
+
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    cur_section: tuple[str, ...] | None = None
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+        if stripped.startswith("["):
+            parts = _parse_toml_section_parts(line)
+            cur_section = tuple(parts) if parts else None
+            out.append(line)
+            idx += 1
+            continue
+        if cur_section in section_replacements and re.match(r'^\s*"?kernel_args"?\s*=', line):
+            # Consume single-line or multi-line array using string- and comment-aware bracket scan
+            rhs = line.split("=", 1)[1]
+            bracket_depth = _toml_bracket_delta(rhs)
+            idx += 1
+            while bracket_depth > 0 and idx < len(lines):
+                bracket_depth += _toml_bracket_delta(lines[idx])
+                idx += 1
+            out.append(f'"kernel_args" = {json.dumps(section_replacements[cur_section])}\n')
+            continue
+        out.append(line)
+        idx += 1
+
+    patched = "".join(out)
+    try:
+        re_parsed = tomllib.loads(patched)
+    except tomllib.TOMLDecodeError as exc:
+        raise BuildExecutionError(f"Failed to patch staged board.toml kernel_args cleanly: {exc}") from exc
+
+    # Fail closed if any targeted section was not rewritten (e.g., inline/dotted table form)
+    for sec_tuple, expected_args in section_replacements.items():
+        node: Any = re_parsed
+        for part in sec_tuple:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        actual_args = node.get("kernel_args") if isinstance(node, dict) else None
+        if actual_args != expected_args:
+            sec_label = ".".join(sec_tuple)
+            raise BuildExecutionError(
+                f"Failed to rewrite [{sec_label}].kernel_args in staged board.toml "
+                f"(unsupported inline or dotted TOML syntax)"
+            )
+
+    summary = {".".join(k): v for k, v in sorted(section_replacements.items())}
+    return patched, summary
+
+
 def _stage_cow_tree_with_submodules(
     *,
     top: Path,
@@ -680,6 +845,7 @@ def _assemble_package_legacy_device(
     adapter_cfg: dict[str, Any],
     pkg_cfg: dict[str, Any],
     boot_menu_timeout: int | None = None,
+    usb_debug_boot_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble isolated legacy-device/ sharing CoW copies from legacy-tree/ and isolating firmware cache."""
     _refuse_symlink(legacy_device, "package.legacy-device")
@@ -723,14 +889,22 @@ def _assemble_package_legacy_device(
             src_dev_scripts, dst_dev_scripts, top=top, owned_rel_files=dev_owned_scripts
         )
 
-    # Stage writable board.toml with [firmware].submodules neutralized and optional payload timeout override
+    # Stage writable board.toml with [firmware].submodules neutralized and optional payload overrides
     src_board = src_dev / "board.toml"
+    patched_kargs_summary: dict[str, list[str]] = {}
     if src_board.is_file():
         patched_board = _strip_firmware_submodules_in_board_toml(
             src_board.read_text(encoding="utf-8")
         )
         if boot_menu_timeout is not None:
             patched_board = _patch_board_toml_payload_timeout(patched_board, boot_menu_timeout)
+        if usb_debug_boot_args is not None:
+            patched_board, patched_kargs_summary = _patch_board_toml_kernel_args(
+                patched_board,
+                boot_arg_remove=list(usb_debug_boot_args.get("boot_arg_remove") or []),
+                boot_arg_add=list(usb_debug_boot_args.get("boot_arg_add") or []),
+                max_cmdline_bytes=int(usb_debug_boot_args.get("max_cmdline_bytes", 1000)),
+            )
         atomic_write_text(legacy_device / "board.toml", patched_board)
 
     # Isolate .cache/firmware strictly inside package/firmware-cache
@@ -760,6 +934,7 @@ def _assemble_package_legacy_device(
         "device_dir_rel": device_dir_rel,
         "root_links": root_links,
         "dir_links": dir_links,
+        "usb_debug_kernel_args": patched_kargs_summary,
     }
 
 
@@ -1271,6 +1446,7 @@ def run_legacy_package_build(
     auto_login: bool | None = None,
     boot_menu_timeout: int | None = None,
     boot_menu_theme: str | None = None,
+    usb_debug: bool | None = None,
     user_stdin_json: str | None = None,
     logger: Logger | None = None,
 ) -> dict[str, Any]:
@@ -1284,6 +1460,17 @@ def run_legacy_package_build(
             "configure [product.releases.<rel>.package] before running `m package`"
         )
     adapter_cfg = (eff.get("kernel") or {}).get("legacy_adapter") or {}
+    usb_debug_cfg = eff.get("usb_debug") or {}
+    eff_usb_debug = resolve_usb_debug_enabled(usb_debug, usb_debug_cfg)
+    usb_debug_boot_args: dict[str, Any] | None = (
+        {
+            "boot_arg_remove": list(usb_debug_cfg.get("boot_arg_remove") or []),
+            "boot_arg_add": list(usb_debug_cfg.get("boot_arg_add") or []),
+            "max_cmdline_bytes": int(usb_debug_cfg.get("max_cmdline_bytes", 1000)),
+        }
+        if eff_usb_debug
+        else None
+    )
 
     if init_data and data_ramdisk:
         raise SchemaError("--init-data and --data-ramdisk cannot be combined")
@@ -1456,6 +1643,7 @@ def run_legacy_package_build(
                 adapter_cfg=adapter_cfg,
                 pkg_cfg=pkg_cfg,
                 boot_menu_timeout=eff_boot_menu_timeout,
+                usb_debug_boot_args=usb_debug_boot_args,
             )
 
     # Plan ordered steps (STRICT DISK-BUDGET ORDER: firmware_preflight BEFORE OS IPSW / data-seed!)
@@ -1493,6 +1681,7 @@ def run_legacy_package_build(
         "auto_login": eff_auto_login,
         "boot_menu_timeout": eff_boot_menu_timeout,
         "boot_menu_theme": eff_boot_menu_theme,
+        "usb_debug_enabled": eff_usb_debug,
         "user_stdin_provided": user_stdin_json is not None,
         "unique_chip_id_provided": eff_chip_id is not None,
         "jobs": eff_jobs,
@@ -1503,6 +1692,19 @@ def run_legacy_package_build(
     }
 
     if dry_run:
+        if usb_debug_boot_args is not None and device_dir_rel:
+            src_dev_abs = ensure_within_workspace(
+                top / device_dir_rel, top, "package.device_dir_rel"
+            )
+            src_board = src_dev_abs / "board.toml"
+            if src_board.is_file():
+                _, dry_kargs = _patch_board_toml_kernel_args(
+                    src_board.read_text(encoding="utf-8"),
+                    boot_arg_remove=list(usb_debug_boot_args.get("boot_arg_remove") or []),
+                    boot_arg_add=list(usb_debug_boot_args.get("boot_arg_add") or []),
+                    max_cmdline_bytes=int(usb_debug_boot_args.get("max_cmdline_bytes", 1000)),
+                )
+                plan_summary["usb_debug_kernel_args"] = dry_kargs
         plan_path = pkg_logs / "package-plan.json"
         write_json_clean(plan_path, plan_summary, top)
         return plan_summary
@@ -1913,6 +2115,7 @@ def run_legacy_package_build(
         "ram_label": ram_label,
         "data_gib": eff_data_gib,
         "volume_uuid": volume_uuid,
+        "usb_debug_enabled": eff_usb_debug,
         "outputs": staged_outputs,
         "steps_executed": steps_executed,
         "assembly": {
@@ -2002,6 +2205,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="DarwinBoot menu theme ('default' or 'oc-like')",
     )
+    parser.add_argument(
+        "--usb-debug",
+        action="store_true",
+        default=False,
+        help="Enable opt-in USB debug boot-arg swap in payload",
+    )
+    parser.add_argument(
+        "--no-usb-debug",
+        action="store_true",
+        default=False,
+        help="Disable opt-in USB debug boot-arg swap in payload",
+    )
     parser.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin")
     parser.add_argument("--no-color", action="store_true", default=False, help="Disable ANSI color output")
     args = parser.parse_args(argv)
@@ -2039,6 +2254,8 @@ def main(argv: list[str] | None = None) -> int:
         if auto_login is None and os.environ.get("UNI_PKG_AUTO_LOGIN") in ("0", "1"):
             auto_login = os.environ.get("UNI_PKG_AUTO_LOGIN") == "1"
 
+        usb_debug_flag = _parse_tri_bool(args.usb_debug, args.no_usb_debug)
+
         eff_data_gib = args.data_gib
         if eff_data_gib is None and os.environ.get("UNI_PKG_DATA_GIB"):
             eff_data_gib = parse_strict_positive_int(
@@ -2067,6 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
             auto_login=auto_login,
             boot_menu_timeout=args.boot_menu_timeout,
             boot_menu_theme=args.boot_menu_theme,
+            usb_debug=usb_debug_flag,
             user_stdin_json=user_stdin_json,
             logger=logger,
         )

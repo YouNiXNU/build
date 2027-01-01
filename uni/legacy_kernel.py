@@ -213,6 +213,164 @@ def _get_step_timeout() -> float | None:
     return None
 
 
+def resolve_usb_debug_enabled(
+    cli_flag: bool | None, usb_debug_cfg: dict[str, Any] | None
+) -> bool:
+    """Resolve opt-in USB debug toggle with precedence: CLI > UNI_USB_DEBUG > default_enabled > False."""
+    cfg = usb_debug_cfg or {}
+    if cli_flag is not None:
+        enabled = bool(cli_flag)
+    else:
+        raw_env = os.environ.get("UNI_USB_DEBUG")
+        if raw_env is not None and raw_env != "":
+            val = raw_env.strip().lower()
+            if val in ("1", "true", "yes", "on"):
+                enabled = True
+            elif val in ("0", "false", "no", "off"):
+                enabled = False
+            else:
+                raise SchemaError(
+                    f"Invalid UNI_USB_DEBUG value '{raw_env}': expected 0 or 1"
+                )
+        else:
+            enabled = bool(cfg.get("default_enabled", False))
+    if enabled and not cfg:
+        raise BuildExecutionError(
+            "USB debug enabled (--usb-debug / UNI_USB_DEBUG=1) but target has no declarative [usb_debug] configuration"
+        )
+    return enabled
+
+
+def _extract_default_xnu_extra_cflags(legacy_tree: Path, link_cmd: list[str] | None) -> str | None:
+    """Read EXTRA_CFLAGS=${XNU_EXTRA_CFLAGS:-...} fallback from the configured link script if present."""
+    if not link_cmd:
+        return None
+    for tok in link_cmd:
+        if not tok.endswith(".sh") or tok.startswith("/") or ".." in Path(tok).parts:
+            continue
+        cand = legacy_tree / tok
+        if cand.is_file():
+            try:
+                text = cand.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            m = re.search(r"EXTRA_CFLAGS=\$\{XNU_EXTRA_CFLAGS:-([^}]+)\}", text)
+            if m:
+                return m.group(1).strip()
+    return None
+
+
+def _resolve_usb_debug_inputs(
+    *,
+    top: Path,
+    legacy_tree: Path,
+    usb_debug_cfg: dict[str, Any],
+    search_bases: list[Path],
+) -> dict[str, Any]:
+    """Validate and resolve all usb_debug source, header, patch, and script inputs."""
+    src_rel = usb_debug_cfg.get("src_rel")
+    if not src_rel:
+        raise BuildExecutionError("usb_debug.src_rel is required when USB debug is enabled")
+    src_abs = ensure_within_workspace(top / src_rel, top, "usb_debug.src_rel")
+    if not src_abs.is_dir():
+        raise BuildExecutionError(f"usb_debug.src_rel directory not found: '{src_rel}'")
+    validate_tree_symlinks_within_workspace(src_abs, top, "usb_debug.src_rel")
+
+    inc_rel = usb_debug_cfg.get("include_rel") or "include"
+    inc_abs = _ensure_within_dir(src_abs / inc_rel, src_abs, "usb_debug.include_rel")
+    if not inc_abs.is_dir():
+        raise BuildExecutionError(
+            f"usb_debug include directory not found: '{src_rel}/{inc_rel}'"
+        )
+
+    xnu_patches: list[tuple[str, Path, str]] = []
+    for idx, p_rel in enumerate(usb_debug_cfg.get("patches") or []):
+        label = f"usb_debug.patches[{idx}]"
+        found: Path | None = None
+        for base in search_bases:
+            cand = base / p_rel
+            if cand.exists() or cand.is_symlink():
+                found = ensure_within_workspace(cand, top, label)
+                break
+        if found is None or not found.is_file():
+            raise BuildExecutionError(f"Declared usb_debug patch '{p_rel}' not found")
+        xnu_patches.append((rel_posix(found, top), found, sha256_file(found)))
+
+    tree_patches = _resolve_driver_patches(
+        top=top,
+        driver_patches=usb_debug_cfg.get("tree_patches") or {},
+        search_bases=search_bases,
+    )
+
+    script_rel = usb_debug_cfg.get("archive_script")
+    if not script_rel:
+        raise BuildExecutionError("usb_debug.archive_script is required when USB debug is enabled")
+    script_abs: Path | None = None
+    for base in search_bases:
+        cand = base / script_rel
+        if cand.exists() or cand.is_symlink():
+            script_abs = ensure_within_workspace(cand, top, "usb_debug.archive_script")
+            break
+    if script_abs is None or not script_abs.is_file():
+        raise BuildExecutionError(f"usb_debug.archive_script not found: '{script_rel}'")
+
+    glue_abs: Path | None = None
+    glue_rel = usb_debug_cfg.get("glue_source")
+    if glue_rel:
+        for base in search_bases:
+            cand = base / glue_rel
+            if cand.exists() or cand.is_symlink():
+                glue_abs = ensure_within_workspace(cand, top, "usb_debug.glue_source")
+                break
+        if glue_abs is None or not glue_abs.is_file():
+            raise BuildExecutionError(f"usb_debug.glue_source not found: '{glue_rel}'")
+
+    archive_out_rel = usb_debug_cfg.get("archive_output")
+    if not archive_out_rel:
+        raise BuildExecutionError("usb_debug.archive_output is required when USB debug is enabled")
+    archive_out_abs = _ensure_link_dest_within(
+        legacy_tree, archive_out_rel, "usb_debug.archive_output"
+    )
+    if archive_out_abs.is_symlink():
+        raise BuildExecutionError(
+            f"Refusing to write usb_debug.archive_output to symlink '{archive_out_rel}'"
+        )
+
+    compile_record_rel = usb_debug_cfg.get("compile_record_rel")
+    compile_record_abs = (
+        _ensure_link_dest_within(legacy_tree, compile_record_rel, "usb_debug.compile_record_rel")
+        if compile_record_rel
+        else None
+    )
+    if compile_record_abs is not None and compile_record_abs.is_symlink():
+        raise BuildExecutionError(
+            f"Refusing to read symlinked usb_debug.compile_record_rel '{compile_record_rel}'"
+        )
+
+    extra_cflags = list(usb_debug_cfg.get("extra_cflags") or ["-DXNU_QCOM_USB_DEBUG=1"])
+
+    return {
+        "src_rel": rel_posix(src_abs, top),
+        "src_abs": src_abs,
+        "src_fingerprint": compute_worktree_content_fingerprint(src_abs),
+        "include_rel": inc_rel,
+        "include_abs": inc_abs,
+        "xnu_patches": xnu_patches,
+        "tree_patches": tree_patches,
+        "extra_cflags": extra_cflags,
+        "archive_script_rel": rel_posix(script_abs, top),
+        "archive_script_abs": script_abs,
+        "archive_script_sha256": sha256_file(script_abs),
+        "glue_rel": rel_posix(glue_abs, top) if glue_abs is not None else None,
+        "glue_abs": glue_abs,
+        "glue_sha256": sha256_file(glue_abs) if glue_abs is not None else None,
+        "compile_record_rel": compile_record_rel,
+        "compile_record_abs": compile_record_abs,
+        "archive_output_rel": archive_out_rel,
+        "archive_output_abs": archive_out_abs,
+    }
+
+
 def _ensure_within_dir(path: Path, root: Path, label: str) -> Path:
     root_res = root.resolve()
     cand_res = path.resolve()
@@ -839,6 +997,7 @@ def _assemble_legacy_tree(
     adapter_cfg: dict[str, Any],
     empty_patches_path: Path,
     patch_search_bases: list[Path] | None = None,
+    usb_debug_inputs: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Assemble isolated legacy-tree/ strictly under out/.../kernel/legacy-tree/."""
     if legacy_tree.is_symlink():
@@ -865,20 +1024,49 @@ def _assemble_legacy_tree(
         driver_patches=adapter_cfg.get("driver_patches") or {},
         search_bases=patch_search_bases or [top],
     )
+    usb_tree_patches_all: dict[str, list[tuple[str, Path, str]]] = dict(
+        (usb_debug_inputs or {}).get("tree_patches") or {}
+    )
+    symlink_maps_cfg = adapter_cfg.get("symlink_maps") or {}
+    usb_cow_dir_patches: dict[str, list[tuple[str, Path, str]]] = {}
+    usb_map_patches: dict[str, list[tuple[str, Path, str]]] = {}
+    for tp_dest, tp_list in sorted(usb_tree_patches_all.items()):
+        if tp_dest in symlink_maps_cfg:
+            usb_map_patches[tp_dest] = tp_list
+        else:
+            usb_cow_dir_patches[tp_dest] = tp_list
+
+    merged_dir_patches: dict[str, list[tuple[str, Path, str]]] = {
+        k: list(v) for k, v in resolved_driver_patches.items()
+    }
+    for k, v in usb_cow_dir_patches.items():
+        merged_dir_patches.setdefault(k, []).extend(v)
+
+    cow_stamps_path = legacy_tree / ".cache" / ".cow-stamps.json"
     dir_links_created, cow_cloned = _populate_symlink_dir_contents(
         root_dir=legacy_tree,
         top=top,
         mapping=adapter_cfg.get("symlink_dir_contents") or {},
         field_name="symlink_dir_contents",
         cow_entries=cow_entries,
-        cow_stamps_path=legacy_tree / ".cache" / ".cow-stamps.json",
-        driver_patches_resolved=resolved_driver_patches,
+        cow_stamps_path=cow_stamps_path,
+        driver_patches_resolved=merged_dir_patches,
     )
 
-    # 2. symlink_maps: exact path symlinks inside legacy-tree
+    # 2. symlink_maps: exact path symlinks inside legacy-tree (CoW-cloned + patched only if in usb_debug.tree_patches)
     map_links_created = 0
     current_symlink_maps: set[str] = set()
-    for dest_rel, src_rel in sorted((adapter_cfg.get("symlink_maps") or {}).items()):
+    map_cow_stamps: dict[str, Any] = {}
+    if cow_stamps_path.is_file():
+        try:
+            loaded_stamps = json.loads(cow_stamps_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_stamps, dict):
+                map_cow_stamps = loaded_stamps
+        except (OSError, json.JSONDecodeError):
+            map_cow_stamps = {}
+    updated_map_stamps = dict(map_cow_stamps)
+
+    for dest_rel, src_rel in sorted(symlink_maps_cfg.items()):
         src_path = ensure_within_workspace(
             top / src_rel, top, f"legacy_adapter.symlink_maps:{dest_rel}"
         )
@@ -887,9 +1075,56 @@ def _assemble_legacy_tree(
                 f"legacy_adapter symlink_maps source missing: '{src_rel}' (for '{dest_rel}')"
             )
         dest_path = _ensure_link_dest_within(legacy_tree, dest_rel, f"symlink_maps.{dest_rel}")
+        map_stamp_key = f"map:{dest_rel}"
+        if dest_rel in usb_map_patches:
+            if not src_path.is_dir():
+                raise BuildExecutionError(
+                    f"usb_debug.tree_patches target '{dest_rel}' must map to a directory, got '{src_rel}'"
+                )
+            validate_tree_symlinks_within_workspace(
+                src_path, top, f"usb_debug.tree_patches:{dest_rel}"
+            )
+            src_fp = compute_worktree_content_fingerprint(src_path)
+            plist = usb_map_patches[dest_rel]
+            expected_stamp = hashlib.sha256(
+                json.dumps(
+                    {"src": src_fp, "patches": [[r, s] for r, _, s in plist]},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            if not (
+                dest_path.is_dir()
+                and not dest_path.is_symlink()
+                and map_cow_stamps.get(map_stamp_key) == expected_stamp
+            ):
+                copy_cow_tree(
+                    src_path,
+                    dest_path,
+                    workspace_top=top,
+                    label=f"usb_debug.tree_patches:{dest_rel}",
+                )
+                try:
+                    _apply_driver_patches_to_cow_dir(dest_path, plist, dest_rel)
+                except BaseException:
+                    shutil.rmtree(dest_path, ignore_errors=True)
+                    updated_map_stamps.pop(map_stamp_key, None)
+                    write_json_clean(cow_stamps_path, updated_map_stamps, top)
+                    raise
+                updated_map_stamps[map_stamp_key] = expected_stamp
+            cow_cloned = sorted(set([*cow_cloned, dest_rel]))
+            current_symlink_maps.add(dest_rel)
+            continue
+
+        # Not patched by usb_debug: if previously CoW-cloned for usb_debug, remove CoW dir before symlinking
+        if dest_path.is_dir() and not dest_path.is_symlink() and map_stamp_key in map_cow_stamps:
+            shutil.rmtree(dest_path)
+            updated_map_stamps.pop(map_stamp_key, None)
         _safe_symlink(src_path, dest_path)
         current_symlink_maps.add(dest_rel)
         map_links_created += 1
+
+    if updated_map_stamps != map_cow_stamps:
+        write_json_clean(cow_stamps_path, updated_map_stamps, top)
 
     # 3. Auto-create components.toml legacy_name aliases inside real legacy-tree subdirs only
     catalog = _load_components_catalog(legacy_tree)
@@ -958,24 +1193,44 @@ def _assemble_legacy_tree(
     if not src_tree_sha:
         src_tree_sha = compute_source_tree_digest(kernel_src)["sha256"]
 
+    usb_xnu_patches: list[tuple[str, Path, str]] = list(
+        (usb_debug_inputs or {}).get("xnu_patches") or []
+    )
+    usb_xnu_patch_stamps = [{"path": r, "sha256": s} for r, _, s in usb_xnu_patches]
+
     xnu_work_stamp = legacy_tree / ".cache" / ".xnu-work-stamp.json"
     xnu_copy_method = "reused"
     need_copy = True
     if xnu_work_dir.is_dir() and (xnu_work_dir / ".git").is_dir() and xnu_work_stamp.is_file():
         try:
             prev = json.loads(xnu_work_stamp.read_text(encoding="utf-8"))
-            if prev.get("source_tree_sha256") == src_tree_sha:
+            if (
+                prev.get("source_tree_sha256") == src_tree_sha
+                and (prev.get("usb_debug_patches") or []) == usb_xnu_patch_stamps
+            ):
                 need_copy = False
         except (OSError, json.JSONDecodeError):
             need_copy = True
 
     if need_copy:
+        xnu_work_stamp.unlink(missing_ok=True)
         if xnu_work_dir.exists() or xnu_work_dir.is_symlink():
             if xnu_work_dir.is_symlink() or xnu_work_dir.is_file():
                 xnu_work_dir.unlink()
             else:
                 shutil.rmtree(xnu_work_dir)
         xnu_copy_method = copy_isolated_tree(kernel_src, xnu_work_dir)
+        if usb_xnu_patches:
+            with tempfile.TemporaryDirectory(prefix="uni-usb-xnu-patch-") as patch_home:
+                patch_home_p = Path(patch_home)
+                for patch_ws_rel, patch_abs, _ in usb_xnu_patches:
+                    rc_p, err_p = _apply_patch_file(xnu_work_dir, patch_abs, patch_home_p)
+                    if rc_p != 0:
+                        shutil.rmtree(xnu_work_dir, ignore_errors=True)
+                        raise BuildExecutionError(
+                            f"Failed to apply usb_debug patch '{patch_ws_rel}' to xnu-work "
+                            f"(exit {rc_p}): {err_p}"
+                        )
         git_bin = shutil.which("git")
         if not git_bin:
             raise BuildExecutionError("git is required to initialize isolated legacy xnu-work directory")
@@ -992,11 +1247,13 @@ def _assemble_legacy_tree(
                 raise BuildExecutionError(
                     f"git init inside legacy xnu-work failed: {(proc.stderr or proc.stdout).strip()}"
                 )
-        write_json_clean(
-            xnu_work_stamp,
-            {"source_tree_sha256": src_tree_sha, "copy_method": xnu_copy_method},
-            top,
-        )
+        stamp_payload: dict[str, Any] = {
+            "source_tree_sha256": src_tree_sha,
+            "copy_method": xnu_copy_method,
+        }
+        if usb_xnu_patch_stamps:
+            stamp_payload["usb_debug_patches"] = usb_xnu_patch_stamps
+        write_json_clean(xnu_work_stamp, stamp_payload, top)
 
     # 6. Empty patch list file so legacy scripts skip all patch loops (zero double patching!)
     atomic_write_text(empty_patches_path, "")
@@ -1559,8 +1816,9 @@ def _compute_legacy_build_fingerprint(
     extra_cflags: list[str],
     make_args: list[str],
     driver_patches: list[dict[str, Any]] | None = None,
+    usb_debug_fp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "source_tree_sha256": source_tree_sha256,
         "xnu_vars": {k: xnu_vars[k] for k in sorted(xnu_vars)},
@@ -1577,6 +1835,8 @@ def _compute_legacy_build_fingerprint(
         "make_args": list(make_args),
         "driver_patches": list(driver_patches or []),
     }
+    if usb_debug_fp is not None:
+        payload["usb_debug"] = usb_debug_fp
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return {
         "fingerprint_sha256": hashlib.sha256(raw).hexdigest(),
@@ -1595,6 +1855,7 @@ def run_legacy_adapter(
     kernel_logs: Path,
     dry_run: bool = False,
     jobs: int | None = None,
+    usb_debug: bool | None = None,
     no_color: bool = False,
     quiet: bool = False,
 ) -> dict[str, Any]:
@@ -1650,6 +1911,17 @@ def run_legacy_adapter(
             patch_search_bases.append(la_dev_abs)
     patch_search_bases.append(top)
 
+    usb_debug_cfg = eff.get("usb_debug") or {}
+    usb_debug_enabled = resolve_usb_debug_enabled(usb_debug, usb_debug_cfg)
+    usb_debug_inputs: dict[str, Any] | None = None
+    if usb_debug_enabled:
+        usb_debug_inputs = _resolve_usb_debug_inputs(
+            top=top,
+            legacy_tree=legacy_tree,
+            usb_debug_cfg=usb_debug_cfg,
+            search_bases=patch_search_bases,
+        )
+
     assembly, xnu_work_refreshed = _assemble_legacy_tree(
         top=top,
         legacy_tree=legacy_tree,
@@ -1657,6 +1929,7 @@ def run_legacy_adapter(
         adapter_cfg=adapter_cfg,
         empty_patches_path=empty_patches_path,
         patch_search_bases=patch_search_bases,
+        usb_debug_inputs=usb_debug_inputs,
     )
     catalog = _load_components_catalog(legacy_tree)
     cow_entries = set(adapter_cfg.get("cow_dir_entries") or [])
@@ -1691,6 +1964,44 @@ def run_legacy_adapter(
         jobs=jobs,
     )
     device_dir = Path(env["UNIXNU_DEVICE"])
+
+    usb_debug_fp: dict[str, Any] | None = None
+    if usb_debug_inputs is not None:
+        base_cflags = (env.get("XNU_EXTRA_CFLAGS") or "").strip()
+        if not base_cflags:
+            base_cflags = _extract_default_xnu_extra_cflags(
+                legacy_tree, adapter_cfg.get("link_command")
+            ) or ""
+        injected_cflags = [
+            *usb_debug_inputs["extra_cflags"],
+            f"-I{usb_debug_inputs['include_abs']}",
+        ]
+        env["XNU_EXTRA_CFLAGS"] = " ".join(
+            part for part in [base_cflags, *injected_cflags] if part
+        )
+        usb_debug_fp = {
+            "enabled": True,
+            "src_rel": usb_debug_inputs["src_rel"],
+            "src_fingerprint": usb_debug_inputs["src_fingerprint"],
+            "include_rel": usb_debug_inputs["include_rel"],
+            "compile_record_rel": usb_debug_inputs["compile_record_rel"],
+            "patches": [{"path": r, "sha256": s} for r, _, s in usb_debug_inputs["xnu_patches"]],
+            "tree_patches": [
+                {"dest": dk, "patches": [{"path": r, "sha256": s} for r, _, s in plist]}
+                for dk, plist in sorted(usb_debug_inputs["tree_patches"].items())
+            ],
+            "extra_cflags": list(usb_debug_inputs["extra_cflags"]),
+            "archive_script": {
+                "path": usb_debug_inputs["archive_script_rel"],
+                "sha256": usb_debug_inputs["archive_script_sha256"],
+            },
+            "glue_source": (
+                {"path": usb_debug_inputs["glue_rel"], "sha256": usb_debug_inputs["glue_sha256"]}
+                if usb_debug_inputs["glue_rel"]
+                else None
+            ),
+            "archive_output": usb_debug_inputs["archive_output_rel"],
+        }
 
     raw_archives = (
         list(adapter_cfg["archives"])
@@ -1736,6 +2047,7 @@ def run_legacy_adapter(
         extra_cflags=list(kcfg.get("extra_cflags") or []),
         make_args=list(kcfg.get("make_args") or []),
         driver_patches=assembly.get("driver_patches") or [],
+        usb_debug_fp=usb_debug_fp,
     )
     fp_path = legacy_tree / ".cache" / ".legacy-build-fingerprint.json"
     prev_fp_sha: str | None = None
@@ -1769,6 +2081,8 @@ def run_legacy_adapter(
         "link_command": adapter_cfg.get("link_command"),
         "raw_kernel_output": adapter_cfg["raw_kernel_output"],
         "prelink_enabled": prelink_enabled,
+        "usb_debug_enabled": usb_debug_enabled,
+        "usb_debug": usb_debug_fp,
     }
 
     if dry_run:
@@ -1848,6 +2162,64 @@ def run_legacy_adapter(
         _sync_component_legacy_outputs(legacy_tree, catalog)
         steps_executed.append({"step": step_name, "status": "ok", "elapsed_s": round(elapsed, 2)})
 
+    # Optional opt-in USB debug archive build (between bootstrap/archives and final link)
+    link_env = dict(env)
+    usb_archive_stamp = legacy_tree / ".cache" / ".usb-debug-archive.sha256"
+    usb_archive_sha: str | None = None
+    if usb_debug_inputs is not None:
+        script_abs = usb_debug_inputs["archive_script_abs"]
+        archive_out_abs = usb_debug_inputs["archive_output_abs"]
+        archive_out_abs.parent.mkdir(parents=True, exist_ok=True)
+        usb_cmd: list[str] = (
+            [sys.executable, "-B", str(script_abs)]
+            if script_abs.suffix == ".py"
+            else [str(script_abs)]
+        )
+        usb_cmd.extend(["--src", str(usb_debug_inputs["src_abs"])])
+        if usb_debug_inputs["compile_record_abs"] is not None:
+            usb_cmd.extend(["--compile-record", str(usb_debug_inputs["compile_record_abs"])])
+        usb_cmd.extend(["--output", str(archive_out_abs)])
+        if usb_debug_inputs["glue_abs"] is not None:
+            usb_cmd.extend(["--glue", str(usb_debug_inputs["glue_abs"])])
+
+        usb_env = dict(env)
+        usb_env["UNI_USB_DEBUG"] = "1"
+        usb_env["UNI_USB_DEBUG_SRC"] = str(usb_debug_inputs["src_abs"])
+        usb_env["UNI_USB_DEBUG_ARCHIVE"] = str(archive_out_abs)
+        if usb_debug_inputs["glue_abs"] is not None:
+            usb_env["UNI_USB_DEBUG_GLUE"] = str(usb_debug_inputs["glue_abs"])
+
+        _, elapsed = _run_logged_step(
+            step_name="usb-debug-archive",
+            cmd=usb_cmd,
+            cwd=legacy_tree,
+            env=usb_env,
+            log_path=kernel_logs_abs / "usb-debug-archive.log",
+            logger=logger,
+        )
+        if not archive_out_abs.is_file() or archive_out_abs.stat().st_size == 0:
+            raise BuildExecutionError(
+                f"usb-debug-archive exited 0 without producing non-empty '{usb_debug_inputs['archive_output_rel']}'"
+            )
+        usb_archive_sha = sha256_file(archive_out_abs)
+        prev_usb_sha = (
+            usb_archive_stamp.read_text(encoding="utf-8").strip()
+            if usb_archive_stamp.is_file()
+            else None
+        )
+        if prev_usb_sha != usb_archive_sha:
+            raw_cand = legacy_tree / adapter_cfg["raw_kernel_output"]
+            if raw_cand.is_file() and not raw_cand.is_symlink():
+                raw_cand.unlink()
+        existing_ld = (link_env.get("XNU_EXTRA_LD_ARCHIVES") or "").strip()
+        force_load_flag = f"-Wl,-force_load,{archive_out_abs}"
+        link_env["XNU_EXTRA_LD_ARCHIVES"] = (
+            f"{existing_ld} {force_load_flag}" if existing_ld else force_load_flag
+        )
+        steps_executed.append(
+            {"step": "usb-debug-archive", "status": "ok", "elapsed_s": round(elapsed, 2)}
+        )
+
     # Final kernel link
     link_cmd = adapter_cfg.get("link_command")
     if link_cmd:
@@ -1855,10 +2227,12 @@ def run_legacy_adapter(
             step_name="kernel-link",
             cmd=list(link_cmd),
             cwd=legacy_tree,
-            env=env,
+            env=link_env,
             log_path=kernel_logs_abs / "kernel-link.log",
             logger=logger,
         )
+        if usb_archive_sha is not None:
+            atomic_write_text(usb_archive_stamp, usb_archive_sha + "\n")
         steps_executed.append({"step": "kernel-link", "status": "ok", "elapsed_s": round(elapsed, 2)})
 
     raw_kernel_path = _ensure_within_dir(
@@ -2089,10 +2463,25 @@ def main(argv: list[str] | None = None) -> int:
         default=(os.environ.get("UNI_LEGACY_ADAPTER_DRY_RUN") == "1"),
         help="Assemble legacy-tree, validate config/scripts, and write adapter plan without compiling",
     )
+    parser.add_argument(
+        "--usb-debug",
+        action="store_true",
+        default=False,
+        help="Enable opt-in USB debug console build hooks",
+    )
+    parser.add_argument(
+        "--no-usb-debug",
+        action="store_true",
+        default=False,
+        help="Disable opt-in USB debug console build hooks",
+    )
     args = parser.parse_args(argv)
     logger = Logger(no_color=args.no_color, quiet=args.quiet)
 
     try:
+        if args.usb_debug and args.no_usb_debug:
+            raise SchemaError("--usb-debug and --no-usb-debug cannot be combined")
+        usb_debug_flag = True if args.usb_debug else (False if args.no_usb_debug else None)
         missing = [
             name
             for name, val in (
@@ -2116,6 +2505,7 @@ def main(argv: list[str] | None = None) -> int:
             kernel_logs=kernel_logs,
             dry_run=bool(args.dry_run),
             jobs=args.jobs,
+            usb_debug=usb_debug_flag,
             no_color=args.no_color,
             quiet=args.quiet,
         )

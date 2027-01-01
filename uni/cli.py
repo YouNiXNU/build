@@ -116,6 +116,8 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
         "--no-compress",
         "--delete-aea-after",
         "--delete-decrypted-after",
+        "--usb-debug",
+        "--no-usb-debug",
         "--dry-run",
     }
     idx = 0
@@ -237,6 +239,8 @@ def _build_parser(raw_argv: list[str] | None = None) -> argparse.ArgumentParser:
     p_build.add_argument("--no-compress", action="store_true", default=False, help="Do not compress userdata-root.img")
     p_build.add_argument("--delete-aea-after", action="store_true", default=False, help="Delete verified .dmg.aea archives during 'userdata' (keeps .json sidecars)")
     p_build.add_argument("--delete-decrypted-after", action="store_true", default=False, help="Delete decrypted .dmg files after 'userdata' finishes")
+    p_build.add_argument("--usb-debug", action="store_true", default=False, help="Enable opt-in USB debug console hooks for 'kernel' / 'package'")
+    p_build.add_argument("--no-usb-debug", action="store_true", default=False, help="Disable opt-in USB debug console hooks")
     p_build.add_argument("--dry-run", action="store_true", default=False, help="Plan 'package' or 'userdata' without executing heavy steps")
     p_build.add_argument(
         "goals",
@@ -351,10 +355,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise SchemaError("--auto-login and --no-auto-login cannot be combined")
             if args.compress and args.no_compress:
                 raise SchemaError("--compress and --no-compress cannot be combined")
+            if args.usb_debug and args.no_usb_debug:
+                raise SchemaError("--usb-debug and --no-usb-debug cannot be combined")
             pkg_skip_extract = True if args.skip_extract else (False if args.no_skip_extract else None)
             pkg_skip_setup = True if args.skip_setup else (False if args.no_skip_setup else None)
             pkg_auto_login = True if args.auto_login else (False if args.no_auto_login else None)
             ud_compress = True if args.compress else (False if args.no_compress else None)
+            eff_usb_debug = True if args.usb_debug else (False if args.no_usb_debug else None)
             pkg_user_stdin: str | None = None
             if args.user_stdin:
                 pkg_user_stdin = validate_user_stdin_json(sys.stdin.read())
@@ -387,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     elif goal == "kernel":
                         logger.step(f"kernel {resolved.canonical_target} (-j{eff_jobs})")
-                        res = run_kernel(resolved, jobs=eff_jobs, logger=logger)
+                        res = run_kernel(resolved, jobs=eff_jobs, usb_debug=eff_usb_debug, logger=logger)
                         if res.get("output_log"):
                             logger.info(f"output log: {res['output_log']}")
                         if res.get("dry_run"):
@@ -412,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                             auto_login=pkg_auto_login,
                             boot_menu_timeout=args.boot_menu_timeout,
                             boot_menu_theme=args.boot_menu_theme,
+                            usb_debug=eff_usb_debug,
                             user_stdin_json=pkg_user_stdin,
                             dry_run=bool(args.dry_run),
                             logger=logger,

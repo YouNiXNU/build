@@ -520,6 +520,7 @@ def run_kernel(
     resolved: ResolvedTarget,
     *,
     jobs: int | None = None,
+    usb_debug: bool | None = None,
     logger: Logger | None = None,
 ) -> dict[str, Any]:
     """Run kernel-prep, verify cross-compile toolchain & build entry, and invoke build subprocess."""
@@ -624,6 +625,10 @@ def run_kernel(
                 "UNIXNU_SKIP_PATCHES": "1",
             }
         )
+        if usb_debug is True:
+            run_env["UNI_USB_DEBUG"] = "1"
+        elif usb_debug is False:
+            run_env["UNI_USB_DEBUG"] = "0"
         if logger is not None:
             if not logger.out_color and not logger.err_color:
                 run_env["UNI_NO_COLOR"] = "1"
@@ -863,6 +868,7 @@ def run_package(
     auto_login: bool | None = None,
     boot_menu_timeout: int | None = None,
     boot_menu_theme: str | None = None,
+    usb_debug: bool | None = None,
     user_stdin_json: str | None = None,
     dry_run: bool = False,
     logger: Logger | None = None,
@@ -991,6 +997,12 @@ def run_package(
             cmd.extend(["--boot-menu-timeout", str(boot_menu_timeout)])
         if boot_menu_theme:
             cmd.extend(["--boot-menu-theme", str(boot_menu_theme)])
+        if usb_debug is True:
+            cmd.append("--usb-debug")
+            run_env["UNI_USB_DEBUG"] = "1"
+        elif usb_debug is False:
+            cmd.append("--no-usb-debug")
+            run_env["UNI_USB_DEBUG"] = "0"
         if user_stdin_json is not None:
             cmd.append("--user-stdin")
         if logger is not None and not logger.out_color:
