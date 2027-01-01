@@ -883,9 +883,9 @@ def _validate_package(tbl: Any, source_label: str, prefix: str) -> dict[str, Any
 
     if "boot_menu_theme" in tbl:
         btheme = _expect_str(tbl["boot_menu_theme"], source_label, f"{prefix}.boot_menu_theme").lower()
-        if btheme not in ("default", "oc-like"):
+        if btheme not in ("default", "oc-like", "grub"):
             raise SchemaError(
-                f"{source_label}: '{prefix}.boot_menu_theme' must be 'default' or 'oc-like'"
+                f"{source_label}: '{prefix}.boot_menu_theme' must be 'default', 'oc-like', or 'grub'"
             )
         out["boot_menu_theme"] = btheme
 
