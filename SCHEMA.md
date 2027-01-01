@@ -39,7 +39,7 @@
 ```sh
 source build/envsetup.sh
 lunch <product>-<release>-<variant>
-m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] <nothing|dtb|kernel-prep|kernel|package|bootimage|clean> [...]
+m [-j <N>] [-q|-v] [--no-color] [--unique-chip-id <HEX>] [package-opts] [userdata-opts] <nothing|dtb|kernel-prep|kernel|package|bootimage|userdata|clean> [...]
 ```
 
 | Flag or Env | Behavior |
@@ -136,11 +136,11 @@ Located at `device/<vendor>/<codename>/BoardConfig.toml`.
 
 Located at `device/<vendor>/<codename>/products.toml`. Declares one or more `[[product]]` tables with required keys `name` (`[a-z0-9_]+`), `supported_releases`, and `allowed_base_variants` (`<ns>:<name>`, never `local:`).
 
-Optional fields mirror `BoardConfig.toml` plus `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `baseline`, `build_entry`, `legacy_adapter`, `prelink`, `package`, `userdata`, and per-release override tables `[product.releases.<release>]`.
+Optional fields mirror `BoardConfig.toml` plus `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `baseline`, `build_entry`, `legacy_adapter`, `prelink`, `package`, `userdata`, `usb_debug`, and per-release override tables `[product.releases.<release>]`.
 
 ### Minimal New-Device `products.toml` Template
 
-A new device port only needs the required keys below in `products.toml`. Keep board-shared defaults in `BoardConfig.toml`, and keep OS-specific sections (`prelink`, `legacy_adapter`, `package`, `userdata`) scoped under `[product.releases.<release_id>.*]` so a device targeting multiple OS families never inherits settings across OS releases:
+A new device port only needs the required keys below in `products.toml`. Keep board-shared defaults in `BoardConfig.toml`, and keep OS-specific sections (`prelink`, `legacy_adapter`, `package`, `userdata`, `usb_debug`) scoped under `[product.releases.<release_id>.*]` so a device targeting multiple OS families never inherits settings across OS releases:
 
 ```toml
 schema_version = 1
@@ -163,8 +163,8 @@ dts = "dts/<codename>.dts"
 ```
 
 - **Required in `products.toml`**: `schema_version` (`1`), `[[product]]` (non-empty), and per-product `name`, `supported_releases`, and `allowed_base_variants`.
-- **Optional product / per-release fields**: `device`, `defconfig`, `config_fragments`, `components`, `embedded_components`, `archive_order`, `boot_args`, `text_fixups`, `make_args`, `extra_cflags`, `arm64_link_addr`, `arm64_plkseg_addr`, `large_memory_define`, `driverkit_tag`, `trustcache_tag`, `kernel_configuration`, `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `dts`, `include_dirs`, `adt_tool`, `adt_pipeline`, `adt_config`, `adt_args`, `required_inputs`, `normalizations`, `required_tools`, `build_entry`, `baseline`, `vars`, and release-scoped tables `[product.releases.<release_id>.{legacy_adapter,prelink,package,userdata}]`.
-- **Scoping rule for multi-OS devices**: Place only board-wide hardware/build defaults in `BoardConfig.toml`; keep OS-specific `prelink`, `legacy_adapter`, `package`, and `userdata` tables under `[product.releases.<release_id>.*]` so separate OS releases stay isolated.
+- **Optional product / per-release fields**: `device`, `defconfig`, `config_fragments`, `components`, `embedded_components`, `archive_order`, `boot_args`, `text_fixups`, `make_args`, `extra_cflags`, `arm64_link_addr`, `arm64_plkseg_addr`, `large_memory_define`, `driverkit_tag`, `trustcache_tag`, `kernel_configuration`, `patch_series`, `soc_patch_series`, `os_patch_series`, `patch_series_list`, `dts`, `include_dirs`, `adt_tool`, `adt_pipeline`, `adt_config`, `adt_args`, `required_inputs`, `normalizations`, `required_tools`, `build_entry`, `baseline`, `vars`, and release-scoped tables `[product.releases.<release_id>.{legacy_adapter,prelink,package,userdata,usb_debug}]`.
+- **Scoping rule for multi-OS devices**: Place only board-wide hardware/build defaults in `BoardConfig.toml`; keep OS-specific `prelink`, `legacy_adapter`, `package`, `userdata`, and `usb_debug` tables under `[product.releases.<release_id>.*]` so separate OS releases stay isolated.
 
 ## OS Profile (`<release>.toml`)
 
