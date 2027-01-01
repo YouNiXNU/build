@@ -1532,7 +1532,7 @@ def run_legacy_package_build(
             )
         eff_boot_menu_timeout = cfg_bmt
 
-    # Resolve boot_menu_theme: CLI > env > config ('default' | 'oc-like')
+    # Resolve boot_menu_theme: CLI > env > config ('default' | 'oc-like' | 'grub')
     eff_boot_menu_theme = (
         boot_menu_theme
         or os.environ.get("UNIXNU_BOOT_MENU_THEME")
@@ -1540,9 +1540,9 @@ def run_legacy_package_build(
     )
     if eff_boot_menu_theme is not None:
         eff_boot_menu_theme = str(eff_boot_menu_theme).strip().lower()
-        if eff_boot_menu_theme not in ("default", "oc-like"):
+        if eff_boot_menu_theme not in ("default", "oc-like", "grub"):
             raise SchemaError(
-                f"Invalid --boot-menu-theme '{eff_boot_menu_theme}': must be 'default' or 'oc-like'"
+                f"Invalid --boot-menu-theme '{eff_boot_menu_theme}': must be 'default', 'oc-like', or 'grub'"
             )
 
     if user_stdin_json is not None:
@@ -2203,7 +2203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--boot-menu-theme",
         default=None,
-        help="DarwinBoot menu theme ('default' or 'oc-like')",
+        help="DarwinBoot menu theme ('default', 'oc-like', or 'grub')",
     )
     parser.add_argument(
         "--usb-debug",

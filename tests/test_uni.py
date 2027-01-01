@@ -4238,6 +4238,26 @@ boot_menu_theme = "oc-like"
             orig_parsed = tomllib.loads(src_board_path.read_text(encoding="utf-8"))
             self.assertEqual(orig_parsed["os_overrides"]["os_v2"]["payload"]["timeout"], 1)
 
+            # GRUB must reach both the subprocess environment and payload args.
+            from unittest.mock import patch
+            for source in ("config", "env", "cli"):
+                with self.subTest(source=source), patch.dict(os.environ):
+                    os.environ.pop("UNIXNU_BOOT_MENU_THEME", None)
+                    if source == "config":
+                        b_toml.write_text(b_toml.read_text().replace('"oc-like"', '"grub"'))
+                    else:
+                        b_toml.write_text(b_toml.read_text().replace('"grub"', '"oc-like"'))
+                    if source == "env":
+                        os.environ["UNIXNU_BOOT_MENU_THEME"] = "grub"
+                    extra = ["--boot-menu-theme", "grub"] if source == "cli" else []
+                    capture_json.unlink(missing_ok=True)
+                    rc = cli_main(["--top", str(self.top), "--no-color", "-q", "build",
+                                   "--target", "uni_beta-os_v2-reference", *extra, "package"])
+                    self.assertEqual(rc, 0)
+                    captured = json.loads(capture_json.read_text())
+                    self.assertEqual(captured["env_theme"], "grub")
+                    self.assertEqual(captured["cli_theme"], "grub")
+
             # CLI overrides work and invalid CLI values fail cleanly
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc_ov = cli_main(

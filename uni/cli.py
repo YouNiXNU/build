@@ -232,7 +232,7 @@ def _build_parser(raw_argv: list[str] | None = None) -> argparse.ArgumentParser:
     p_build.add_argument("--auto-login", action="store_true", default=False, help="Enable automatic login for --user-stdin account")
     p_build.add_argument("--no-auto-login", action="store_true", default=False, help="Disable automatic login")
     p_build.add_argument("--boot-menu-timeout", type=_non_negative_int, default=None, help="DarwinBoot menu timeout in seconds (>= 0)")
-    p_build.add_argument("--boot-menu-theme", choices=["default", "oc-like"], default=None, help="DarwinBoot menu theme")
+    p_build.add_argument("--boot-menu-theme", choices=["default", "oc-like", "grub"], default=None, help="DarwinBoot menu theme")
     p_build.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin for 'package'")
     p_build.add_argument("--partition-gib", type=_positive_int, default=None, help="Target userdata partition size in GiB (>= 1)")
     p_build.add_argument("--compress", action="store_true", default=False, help="Compress userdata-root.img with zstd")
