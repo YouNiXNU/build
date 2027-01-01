@@ -20,6 +20,7 @@ from .build_cmds import (
     run_kernel_prep,
     run_nothing,
     run_package,
+    run_userdata,
 )
 from .discovery import find_workspace_top
 from .equivalence import run_verify_equivalence
@@ -81,6 +82,7 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
         "--data-gib",
         "--gpu-backend",
         "--data-ramdisk",
+        "--partition-gib",
     }
     bool_flags = {
         "--no-color",
@@ -99,6 +101,10 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
         "--auto-login",
         "--no-auto-login",
         "--user-stdin",
+        "--compress",
+        "--no-compress",
+        "--delete-aea-after",
+        "--delete-decrypted-after",
         "--dry-run",
     }
     idx = 0
@@ -128,6 +134,7 @@ def _normalize_build_argv(argv: list[str]) -> list[str]:
                     "--data-gib=",
                     "--gpu-backend=",
                     "--data-ramdisk=",
+                    "--partition-gib=",
                 )
             )
             or (tok.startswith("-j") and len(tok) > 2)
@@ -210,11 +217,16 @@ def _build_parser(raw_argv: list[str] | None = None) -> argparse.ArgumentParser:
     p_build.add_argument("--auto-login", action="store_true", default=False, help="Enable automatic login for --user-stdin account")
     p_build.add_argument("--no-auto-login", action="store_true", default=False, help="Disable automatic login")
     p_build.add_argument("--user-stdin", action="store_true", default=False, help="Read account JSON from stdin for 'package'")
-    p_build.add_argument("--dry-run", action="store_true", default=False, help="Plan 'package' without executing or requiring sudo")
+    p_build.add_argument("--partition-gib", type=_positive_int, default=None, help="Target userdata partition size in GiB (>= 1)")
+    p_build.add_argument("--compress", action="store_true", default=False, help="Compress userdata-root.img with zstd")
+    p_build.add_argument("--no-compress", action="store_true", default=False, help="Do not compress userdata-root.img")
+    p_build.add_argument("--delete-aea-after", action="store_true", default=False, help="Delete verified .dmg.aea archives during 'userdata' (keeps .json sidecars)")
+    p_build.add_argument("--delete-decrypted-after", action="store_true", default=False, help="Delete decrypted .dmg files after 'userdata' finishes")
+    p_build.add_argument("--dry-run", action="store_true", default=False, help="Plan 'package' or 'userdata' without executing heavy steps")
     p_build.add_argument(
         "goals",
         nargs="+",
-        choices=["nothing", "dtb", "kernel-prep", "kernel", "package", "bootimage", "clean"],
+        choices=["nothing", "dtb", "kernel-prep", "kernel", "package", "bootimage", "userdata", "clean"],
         help="Build goal(s) to execute",
     )
 
@@ -322,9 +334,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise SchemaError("--skip-setup and --no-skip-setup cannot be combined")
             if args.auto_login and args.no_auto_login:
                 raise SchemaError("--auto-login and --no-auto-login cannot be combined")
+            if args.compress and args.no_compress:
+                raise SchemaError("--compress and --no-compress cannot be combined")
             pkg_skip_extract = True if args.skip_extract else (False if args.no_skip_extract else None)
             pkg_skip_setup = True if args.skip_setup else (False if args.no_skip_setup else None)
             pkg_auto_login = True if args.auto_login else (False if args.no_auto_login else None)
+            ud_compress = True if args.compress else (False if args.no_compress else None)
             pkg_user_stdin: str | None = None
             if args.user_stdin:
                 pkg_user_stdin = validate_user_stdin_json(sys.stdin.read())
@@ -391,6 +406,28 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             logger.pass_(
                                 f"package: {resolved.canonical_target} ({len(res['artifacts'])} artifacts)"
+                            )
+                    elif goal == "userdata":
+                        logger.step(f"userdata {resolved.canonical_target} (-j{eff_jobs})")
+                        res = run_userdata(
+                            resolved,
+                            jobs=eff_jobs,
+                            partition_gib=args.partition_gib,
+                            compress=ud_compress,
+                            delete_aea_after=bool(args.delete_aea_after),
+                            delete_decrypted_after=bool(args.delete_decrypted_after),
+                            dry_run=bool(args.dry_run),
+                            logger=logger,
+                        )
+                        if res.get("output_log"):
+                            logger.info(f"output log: {res['output_log']}")
+                        if res.get("dry_run"):
+                            logger.warn(f"userdata dry-run completed ({resolved.canonical_target})")
+                        else:
+                            max_dg = (res.get("details") or {}).get("max_data_gib")
+                            extra_s = f", max_data_gib={max_dg} GiB" if max_dg is not None else ""
+                            logger.pass_(
+                                f"userdata: {resolved.canonical_target} ({len(res['artifacts'])} artifacts{extra_s})"
                             )
                     elif goal == "clean":
                         logger.step(f"clean {resolved.canonical_target}")

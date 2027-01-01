@@ -995,10 +995,140 @@ def _validate_package(tbl: Any, source_label: str, prefix: str) -> dict[str, Any
     return out
 
 
+_VROOT_OBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _validate_userdata(tbl: Any, source_label: str, prefix: str) -> dict[str, Any]:
+    _check_keys(
+        tbl,
+        {
+            "tool_entry",
+            "legacy_root",
+            "device_dir_rel",
+            "os_arg",
+            "os_profile_rel",
+            "default_partition_gib",
+            "reserve_mib",
+            "guard_blocks",
+            "compress",
+            "objects",
+            "local_modules",
+            "symlink_maps",
+            "cow_dirs",
+            "device_symlink_dir_contents",
+            "extra_env",
+            "required_tools",
+        },
+        set(),
+        source_label,
+        prefix,
+    )
+    _reject_secret_keys(tbl, source_label, prefix)
+    out: dict[str, Any] = {}
+    for k in ("tool_entry", "legacy_root", "device_dir_rel", "os_profile_rel"):
+        if k in tbl:
+            out[k] = _expect_rel_path(tbl[k], source_label, f"{prefix}.{k}")
+    if "os_arg" in tbl:
+        out["os_arg"] = _expect_str(tbl["os_arg"], source_label, f"{prefix}.os_arg")
+    for k in ("default_partition_gib", "reserve_mib", "guard_blocks"):
+        if k in tbl:
+            out[k] = _expect_int(tbl[k], source_label, f"{prefix}.{k}", positive=True)
+    if "compress" in tbl:
+        out["compress"] = _expect_bool(tbl["compress"], source_label, f"{prefix}.compress")
+    if "objects" in tbl:
+        raw_objs = tbl["objects"]
+        if not isinstance(raw_objs, list):
+            raise SchemaError(f"{source_label}: '{prefix}.objects' must be a list of tables")
+        if len(raw_objs) > 4:
+            raise SchemaError(f"{source_label}: '{prefix}.objects' supports at most 4 entries")
+        seen_names: set[str] = set()
+        objs_out: list[dict[str, str]] = []
+        for idx, entry in enumerate(raw_objs):
+            ep = f"{prefix}.objects[{idx}]"
+            _check_keys(
+                entry,
+                {"name", "ipsw_member", "manifest_header_rel"},
+                {"name", "ipsw_member", "manifest_header_rel"},
+                source_label,
+                ep,
+            )
+            name = _expect_str(entry["name"], source_label, f"{ep}.name")
+            if len(name.encode("utf-8")) > 31 or not _VROOT_OBJECT_NAME_RE.fullmatch(name):
+                raise SchemaError(
+                    f"{source_label}: '{ep}.name' must match [A-Za-z0-9_.-]+ and fit in 31 bytes, got '{name}'"
+                )
+            if name in seen_names:
+                raise SchemaError(f"{source_label}: duplicate userdata object name '{name}'")
+            seen_names.add(name)
+            ipsw_member = _expect_str(entry["ipsw_member"], source_label, f"{ep}.ipsw_member")
+            manifest_header_rel = _expect_rel_path(
+                entry["manifest_header_rel"], source_label, f"{ep}.manifest_header_rel"
+            )
+            objs_out.append(
+                {
+                    "name": name,
+                    "ipsw_member": ipsw_member,
+                    "manifest_header_rel": manifest_header_rel,
+                }
+            )
+        out["objects"] = objs_out
+    if "local_modules" in tbl:
+        raw_lm = tbl["local_modules"]
+        if not isinstance(raw_lm, dict):
+            raise SchemaError(f"{source_label}: '{prefix}.local_modules' must be a table")
+        lm_out: dict[str, str] = {}
+        for mod_key, ws_rel in raw_lm.items():
+            mk = _expect_str(mod_key, source_label, f"{prefix}.local_modules")
+            if not re.fullmatch(r"[a-z]+:[A-Za-z0-9_.-]+", mk):
+                raise SchemaError(
+                    f"{source_label}: '{prefix}.local_modules.{mk}' key must be '<kind>:<name>'"
+                )
+            lm_out[mk] = _expect_rel_path(ws_rel, source_label, f"{prefix}.local_modules.{mk}")
+        out["local_modules"] = lm_out
+    if "symlink_maps" in tbl:
+        raw_sm = tbl["symlink_maps"]
+        if not isinstance(raw_sm, dict):
+            raise SchemaError(f"{source_label}: '{prefix}.symlink_maps' must be a table")
+        sm_out: dict[str, str] = {}
+        for dk, sv in raw_sm.items():
+            ck = _expect_rel_path(dk, source_label, f"{prefix}.symlink_maps")
+            sm_out[ck] = _expect_rel_path(sv, source_label, f"{prefix}.symlink_maps.{ck}")
+        out["symlink_maps"] = sm_out
+    if "cow_dirs" in tbl:
+        out["cow_dirs"] = _expect_str_list(
+            tbl["cow_dirs"], source_label, f"{prefix}.cow_dirs", rel_paths=True
+        )
+    if "device_symlink_dir_contents" in tbl:
+        raw_sdc = tbl["device_symlink_dir_contents"]
+        if not isinstance(raw_sdc, dict):
+            raise SchemaError(
+                f"{source_label}: '{prefix}.device_symlink_dir_contents' must be a table"
+            )
+        sdc_out: dict[str, list[str]] = {}
+        for dest_k, src_list in raw_sdc.items():
+            dk = _expect_rel_path(dest_k, source_label, f"{prefix}.device_symlink_dir_contents")
+            sdc_out[dk] = _expect_str_list(
+                src_list,
+                source_label,
+                f"{prefix}.device_symlink_dir_contents.{dk}",
+                rel_paths=True,
+            )
+        out["device_symlink_dir_contents"] = sdc_out
+    if "extra_env" in tbl:
+        env_map = _expect_str_map(tbl["extra_env"], source_label, f"{prefix}.extra_env")
+        _reject_secret_keys(env_map, source_label, f"{prefix}.extra_env")
+        out["extra_env"] = env_map
+    if "required_tools" in tbl:
+        out["required_tools"] = _expect_str_list(
+            tbl["required_tools"], source_label, f"{prefix}.required_tools"
+        )
+    return out
+
+
 def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, Any]:
     _check_keys(
         data,
-        {"schema_version", "board", "kernel", "dtb", "components", "prelink", "package", "vars"},
+        {"schema_version", "board", "kernel", "dtb", "components", "prelink", "package", "userdata", "vars"},
         {"schema_version", "board"},
         source_label,
     )
@@ -1153,6 +1283,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
 
     prelink_out = _validate_prelink(data["prelink"], source_label, "prelink") if "prelink" in data else {}
     package_out = _validate_package(data["package"], source_label, "package") if "package" in data else {}
+    userdata_out = _validate_userdata(data["userdata"], source_label, "userdata") if "userdata" in data else {}
     vars_out = _expect_scalar_map(data["vars"], source_label, "vars", forbid_reserved_vars=True) if "vars" in data else {}
 
     return {
@@ -1163,6 +1294,7 @@ def validate_board_config(data: dict[str, Any], source_label: str) -> dict[str, 
         "embedded_components": embedded_components,
         "prelink": prelink_out,
         "package": package_out,
+        "userdata": userdata_out,
         "vars": vars_out,
     }
 
@@ -1205,6 +1337,7 @@ def _validate_release_override(
             "legacy_adapter",
             "prelink",
             "package",
+            "userdata",
             "baseline",
             "vars",
         },
@@ -1279,6 +1412,8 @@ def _validate_release_override(
         out["prelink"] = _validate_prelink(tbl["prelink"], source_label, f"{prefix}.prelink")
     if "package" in tbl:
         out["package"] = _validate_package(tbl["package"], source_label, f"{prefix}.package")
+    if "userdata" in tbl:
+        out["userdata"] = _validate_userdata(tbl["userdata"], source_label, f"{prefix}.userdata")
     if "baseline" in tbl:
         out["baseline"] = _expect_rel_path(tbl["baseline"], source_label, f"{prefix}.baseline")
     if "vars" in tbl:
@@ -1338,6 +1473,7 @@ def validate_products(
                 "legacy_adapter",
                 "prelink",
                 "package",
+                "userdata",
                 "baseline",
                 "vars",
                 "releases",
@@ -1423,6 +1559,7 @@ def validate_products(
                 "legacy_adapter": _validate_legacy_adapter(prod["legacy_adapter"], source_label, f"{prefix}.legacy_adapter") if "legacy_adapter" in prod else {},
                 "prelink": _validate_prelink(prod["prelink"], source_label, f"{prefix}.prelink") if "prelink" in prod else {},
                 "package": _validate_package(prod["package"], source_label, f"{prefix}.package") if "package" in prod else {},
+                "userdata": _validate_userdata(prod["userdata"], source_label, f"{prefix}.userdata") if "userdata" in prod else {},
                 "baseline": _expect_rel_path(prod["baseline"], source_label, f"{prefix}.baseline") if "baseline" in prod else None,
                 "vars": _expect_scalar_map(prod["vars"], source_label, f"{prefix}.vars", forbid_reserved_vars=True) if "vars" in prod else {},
                 "releases": releases_out,

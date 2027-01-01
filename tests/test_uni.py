@@ -36,6 +36,7 @@ from uni.build_cmds import (  # noqa: E402
     run_kernel_prep,
     run_nothing,
     run_package,
+    run_userdata,
 )
 from uni.cli import main as cli_main  # noqa: E402
 from uni.discovery import load_capabilities  # noqa: E402
@@ -69,6 +70,11 @@ from uni.legacy_package import (  # noqa: E402
     redact_secrets,
     run_legacy_package_build,
     validate_user_stdin_json,
+)
+from uni.legacy_userdata import (  # noqa: E402
+    compute_partition_budget,
+    generate_and_verify_vroot_hashes,
+    parse_manifest_header,
 )
 from uni.patches import copy_cow_tree  # noqa: E402
 from uni.log import (  # noqa: E402
@@ -3705,6 +3711,402 @@ skip_extract = true
             b_toml.write_text(orig_b, encoding="utf-8")
             (ext_up / "unixnu").unlink(missing_ok=True)
             (ext_up / "scripts" / "leaky-seed.py").unlink(missing_ok=True)
+
+    def _build_synthetic_vroot_header(
+        self, raw_image: bytes, *, bad_table: bool = False
+    ) -> tuple[bytes, str, str]:
+        self.assertEqual(len(raw_image) % 4096, 0)
+        img_digest = hashlib.sha256(raw_image).digest()
+        table = b"".join(
+            hashlib.sha256(raw_image[i : i + 4096]).digest()
+            for i in range(0, len(raw_image), 4096)
+        )
+        table_digest = hashlib.sha256(table).digest()
+        if bad_table:
+            table_digest = bytes([table_digest[0] ^ 0xFF]) + table_digest[1:]
+        key_digest = hashlib.sha256(b"synthetic-trusted-key").digest()
+        hdr = bytearray(544)
+        hdr[0:8] = b"VROOT01\x00"
+        hdr[56:88] = img_digest
+        hdr[88:120] = table_digest
+        hdr[120:152] = key_digest
+        return bytes(hdr), img_digest.hex(), table_digest.hex()
+
+    def test_30_userdata_schema_partition_budget_and_vroot_verification(self) -> None:
+        # 1. Partition budget math (112 GiB + 17,603,493,888 B root -> exact 93 GiB max_data_gib)
+        budget = compute_partition_budget(
+            partition_gib=112,
+            root_image_bytes=17_603_493_888,
+            guard_blocks=1024,
+            reserve_mib=1024,
+        )
+        self.assertEqual(budget["partition_bytes"], 120_259_084_288)
+        self.assertEqual(budget["avail_bytes"], 101_577_654_272)
+        self.assertEqual(budget["max_fit_gib"], 94)
+        self.assertEqual(budget["max_data_gib"], 93)
+
+        with self.assertRaises(BuildExecutionError):
+            compute_partition_budget(
+                partition_gib=16,
+                root_image_bytes=17_603_493_888,
+                guard_blocks=1024,
+                reserve_mib=1024,
+            )
+
+        # 2. Key-independent VerifiedRoot hashes.bin + manifest.header.bin verification
+        vroot_tmp = self.top / "out" / "test_vroot_tmp"
+        vroot_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            raw_img = (b"A" * 4096) + (b"B" * 4096) + (b"C" * 4096)
+            dmg_p = vroot_tmp / "os.dmg"
+            dmg_p.write_bytes(raw_img)
+            hdr_bytes, exp_img_sha, exp_tbl_sha = self._build_synthetic_vroot_header(raw_img)
+            hdr_p = vroot_tmp / "manifest.header.bin"
+            hdr_p.write_bytes(hdr_bytes)
+
+            parsed = parse_manifest_header(hdr_p)
+            self.assertEqual(parsed["image_sha256"], exp_img_sha)
+            self.assertEqual(parsed["table_sha256"], exp_tbl_sha)
+
+            hashes_p = vroot_tmp / "OS.vroot.hashes.bin"
+            res = generate_and_verify_vroot_hashes(
+                object_name="OS.vroot",
+                dmg_path=dmg_p,
+                manifest_header_path=hdr_p,
+                hashes_out_path=hashes_p,
+            )
+            self.assertTrue(hashes_p.is_file())
+            self.assertEqual(hashes_p.stat().st_size, 3 * 32)
+            self.assertEqual(res["blocks"], 3)
+            self.assertEqual(res["image_sha256"], exp_img_sha)
+            self.assertEqual(res["table_sha256"], exp_tbl_sha)
+            self.assertEqual(hashlib.sha256(hashes_p.read_bytes()).hexdigest(), exp_tbl_sha)
+
+            # Corrupt table_hash in manifest.header.bin[88:120] -> must fail & remove hashes.bin
+            bad_tbl_hdr, _, _ = self._build_synthetic_vroot_header(raw_img, bad_table=True)
+            bad_tbl_p = vroot_tmp / "bad_table.header.bin"
+            bad_tbl_p.write_bytes(bad_tbl_hdr)
+            bad_out = vroot_tmp / "bad_table.hashes.bin"
+            with self.assertRaises(BuildExecutionError) as cm_tbl:
+                generate_and_verify_vroot_hashes(
+                    object_name="OS.vroot",
+                    dmg_path=dmg_p,
+                    manifest_header_path=bad_tbl_p,
+                    hashes_out_path=bad_out,
+                )
+            self.assertIn("table_hash mismatch", str(cm_tbl.exception))
+            self.assertFalse(bad_out.exists())
+
+            # Corrupt 1 byte in DMG -> must fail on image_sha256[56:88] & remove hashes.bin
+            corrupt_dmg = vroot_tmp / "corrupt.dmg"
+            corrupt_dmg.write_bytes(b"Z" + raw_img[1:])
+            bad_img_out = vroot_tmp / "bad_img.hashes.bin"
+            with self.assertRaises(BuildExecutionError) as cm_img:
+                generate_and_verify_vroot_hashes(
+                    object_name="OS.vroot",
+                    dmg_path=corrupt_dmg,
+                    manifest_header_path=hdr_p,
+                    hashes_out_path=bad_img_out,
+                )
+            self.assertIn("image_sha256 mismatch", str(cm_img.exception))
+            self.assertFalse(bad_img_out.exists())
+
+            # Corrupt magic / truncated header -> must fail
+            trunc_p = vroot_tmp / "trunc.header.bin"
+            trunc_p.write_bytes(b"VROOT01\x00" + b"\x00" * 100)
+            with self.assertRaises(BuildExecutionError):
+                parse_manifest_header(trunc_p)
+            bad_magic_p = vroot_tmp / "badmagic.header.bin"
+            bad_magic_p.write_bytes(b"NOTVROOT" + b"\x00" * 536)
+            with self.assertRaises(BuildExecutionError):
+                parse_manifest_header(bad_magic_p)
+        finally:
+            shutil.rmtree(vroot_tmp, ignore_errors=True)
+
+        # 3. Schema validation: strict keys, secret rejection, max 4 objects, positive ints, rel paths
+        b_toml = self.top / "device" / "acme" / "beta" / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+        bad_snippets = [
+            '[userdata]\nunknown_key = true\n',
+            '[userdata]\ndefault_partition_gib = 0\n',
+            '[userdata]\nreserve_mib = -1\n',
+            '[userdata]\nguard_blocks = 0\n',
+            '[userdata]\nextra_env = { PRIVATE_KEY = "nope" }\n',
+            '[userdata]\nobjects = [{ name = "a", ipsw_member = "OS", manifest_header_rel = "../escape.bin" }]\n',
+            '[userdata]\nobjects = [{ name = "dup", ipsw_member = "OS", manifest_header_rel = "a.bin" }, { name = "dup", ipsw_member = "App", manifest_header_rel = "b.bin" }]\n',
+            '[userdata]\nobjects = ['
+            + ", ".join(
+                f'{{ name = "o{i}", ipsw_member = "M{i}", manifest_header_rel = "h{i}.bin" }}'
+                for i in range(5)
+            )
+            + "]\n",
+        ]
+        try:
+            for snip in bad_snippets:
+                b_toml.write_text(
+                    'schema_version = 1\n[board]\ndefconfig = "beta_defconfig"\n' + snip,
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SchemaError, msg=f"Should reject: {snip}"):
+                    resolve_target(self.top, "uni_beta-os_v2-reference")
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+
+    def test_31_userdata_cli_dry_run_end_to_end_hygiene_and_isolation(self) -> None:
+        self._setup_mock_legacy_fixture()
+        ext_up = self.top / "external" / "upstream"
+        ext_dev = self.top / "external" / "dev_overlay"
+        (ext_dev / "board.toml").write_text(
+            'schema_version = 2\n[board]\nname = "beta"\nos_profile = "os_v2"\n'
+            '[kernel]\ndefconfig = "beta_defconfig"\n',
+            encoding="utf-8",
+        )
+
+        # Synthetic raw OS disk image + verified sidecars + .aea archive inside shared out/ipsw/
+        raw_os = (b"\x11" * 4096) + (b"\x22" * 4096) + (b"\x33" * 4096) + (b"\x44" * 4096)
+        hdr_bytes, exp_img_sha, exp_tbl_sha = self._build_synthetic_vroot_header(raw_os)
+        pol_dir = ext_dev / "scripts" / "policies" / "os_v2" / "OS"
+        pol_dir.mkdir(parents=True, exist_ok=True)
+        (pol_dir / "manifest.header.bin").write_bytes(hdr_bytes)
+
+        shared_ipsw = self.top / "out" / "ipsw" / "testbuild"
+        shared_ipsw.mkdir(parents=True, exist_ok=True)
+        dmg_file = shared_ipsw / "os_image.dmg"
+        aea_file = shared_ipsw / "os_image.dmg.aea"
+        dmg_json = shared_ipsw / "os_image.dmg.json"
+        aea_json = shared_ipsw / "os_image.dmg.aea.json"
+        dmg_file.write_bytes(raw_os)
+        aea_file.write_bytes(b"FAKE-AEA-ARCHIVE-BYTES")
+        aea_sha = hashlib.sha256(aea_file.read_bytes()).hexdigest()
+        aea_json.write_text(
+            json.dumps({"component": "OS", "member": "os_image.dmg.aea", "size": aea_file.stat().st_size, "sha256": aea_sha}) + "\n",
+            encoding="utf-8",
+        )
+        dmg_json.write_text(
+            json.dumps({"member": "os_image.dmg.aea", "aea_sha256": aea_sha, "size": len(raw_os), "sha256": exp_img_sha}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Mock unixnu entrypoint supporting `ipsw fetch` and `build userdata` with --object checks
+        (ext_up / "unixnu").write_text(
+            f"""#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+
+args = sys.argv[1:]
+if "ipsw" in args and "fetch" in args:
+    print({str(dmg_file)!r}, flush=True)
+    sys.exit(0)
+
+if "build" in args and "userdata" in args:
+    out_root = pathlib.Path(args[args.index("--out") + 1])
+    objs = []
+    for i, tok in enumerate(args):
+        if tok == "--object" and i + 1 < len(args):
+            name, _, fpath = args[i + 1].partition("=")
+            p = pathlib.Path(fpath)
+            assert p.is_file(), f"missing object file {{p}}"
+            objs.append({{"name": name, "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}})
+    assert any(o["name"] == "OS.vroot" for o in objs), f"missing OS.vroot in {{objs}}"
+    work = out_root / "beta" / "os_v2" / "beta" / "userdata"
+    work.mkdir(parents=True, exist_ok=True)
+    img_p = work / "userdata-root.img"
+    payload = b"SHNGROOT" + b"\\x00" * (4096 - 8)
+    img_p.write_bytes(payload)
+    rep_sha = hashlib.sha256(payload).hexdigest()
+    if os.environ.get("TEST_FORGE_IMAGE_SHA") == "1":
+        rep_sha = "0" * 64
+    rep = {{
+        "image_bytes": len(payload),
+        "image_sha256": rep_sha,
+        "manifest_sha256": hashlib.sha256(payload).hexdigest(),
+        "windows": [{{"name": "OS", "offset": 1048576, "size": {len(raw_os)}, "sha256": {exp_img_sha!r}}}],
+        "objects": objs,
+        "userdata_bytes": 120259084288,
+        "flash_command": f"fastboot flash userdata {{img_p}}",
+        "source": "local",
+        "hardware_tested": False,
+    }}
+    (work / "userdata-root.json").write_text(json.dumps(rep, indent=2) + "\\n", encoding="utf-8")
+    sys.exit(0)
+
+sys.exit(f"unexpected mock unixnu args: {{args}}")
+""",
+            encoding="utf-8",
+        )
+        (ext_up / "unixnu").chmod(0o755)
+
+        # Fake zstd executable on PATH so --compress is tested even if host lacks zstd
+        fake_bin = self.top / "out" / "fake_zstd_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_zstd = fake_bin / "zstd"
+        fake_zstd.write_text(
+            """#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+out_p = pathlib.Path(args[args.index("-o") + 1])
+in_p = pathlib.Path(args[args.index("-o") - 1])
+out_p.write_bytes(b"ZSTD:" + in_p.read_bytes()[:64])
+""",
+            encoding="utf-8",
+        )
+        fake_zstd.chmod(0o755)
+
+        b_toml = self.top / "device" / "acme" / "beta" / "BoardConfig.toml"
+        orig_b = b_toml.read_text(encoding="utf-8")
+        b_toml.write_text(
+            """schema_version = 1
+[board]
+defconfig = "beta_defconfig"
+[kernel]
+build_entry = "build/bin/uni-legacy-kernel"
+required_tools = []
+[kernel.legacy_adapter]
+legacy_scripts_root = "external/upstream/scripts"
+device_dir_rel = "external/dev_overlay"
+raw_kernel_output = "build/obj/mach"
+[userdata]
+tool_entry = "build/bin/uni-legacy-userdata"
+legacy_root = "external/upstream"
+device_dir_rel = "external/dev_overlay"
+os_arg = "os_v2"
+os_profile_rel = "profiles/os/os_v2/profile.toml"
+default_partition_gib = 112
+reserve_mib = 1024
+guard_blocks = 1024
+compress = false
+
+[[userdata.objects]]
+name = "OS.vroot"
+ipsw_member = "OS"
+manifest_header_rel = "scripts/policies/os_v2/OS/manifest.header.bin"
+""",
+            encoding="utf-8",
+        )
+        try:
+            # 1. Strict positive int check on uni-legacy-userdata CLI
+            ud_bin = str(self.top / "build" / "bin" / "uni-legacy-userdata")
+            for bad_args in (["--partition-gib", "+112"], ["--partition-gib", "0"], ["-j", "+2"]):
+                p_bad = subprocess.run(
+                    [sys.executable, "-B", ud_bin, *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, msg=f"Should reject {bad_args}")
+
+            # 2. --compress + --no-compress mutual exclusion in uni CLI
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_mut = cli_main(
+                    [
+                        "--top", str(self.top), "--no-color", "-q",
+                        "build", "--target", "uni_beta-os_v2-reference",
+                        "--compress", "--no-compress", "userdata",
+                    ]
+                )
+            self.assertNotEqual(rc_mut, 0)
+
+            # 3. --dry-run validates headers & writes clean userdata-plan.json without running unixnu
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_dry = cli_main(
+                    [
+                        "--top", str(self.top), "--no-color", "-q",
+                        "build", "--target", "uni_beta-os_v2-reference",
+                        "--dry-run", "userdata",
+                    ]
+                )
+            self.assertEqual(rc_dry, 0)
+            r_beta = resolve_target(self.top, "uni_beta-os_v2-reference")
+            plan_file = r_beta.out_dir_abs / "userdata" / "logs" / "userdata-plan.json"
+            self.assertTrue(plan_file.is_file())
+            plan_txt = plan_file.read_text(encoding="utf-8")
+            self.assertNotIn(str(self.top), plan_txt)
+            plan_obj = json.loads(plan_txt)
+            self.assertTrue(plan_obj["dry_run"])
+            self.assertEqual(plan_obj["objects"][0]["expected_table_sha256"], exp_tbl_sha)
+            art_dry = json.loads(
+                (r_beta.out_dir_abs / "manifests" / "artifact-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(art_dry["tasks"]["userdata"]["status"], "dry_run")
+
+            # 3b. Forged image_sha256 in userdata-root.json MUST fail BEFORE publishing userdata-root.img
+            ud_dir = r_beta.out_dir_abs / "userdata"
+            pub_img = ud_dir / "userdata-root.img"
+            with mock.patch.dict(os.environ, {"TEST_FORGE_IMAGE_SHA": "1"}):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_forge = cli_main(
+                        [
+                            "--top", str(self.top), "--no-color", "-q",
+                            "build", "--target", "uni_beta-os_v2-reference",
+                            "--partition-gib", "112", "--no-compress",
+                            "userdata",
+                        ]
+                    )
+            self.assertNotEqual(rc_forge, 0)
+            self.assertFalse(pub_img.exists(), "Unverified userdata-root.img must not be published on SHA mismatch")
+            self.assertTrue(dmg_file.is_file())
+
+            # 4. Full end-to-end build with --partition-gib 112 --compress --delete-aea-after --delete-decrypted-after
+            with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_ok = cli_main(
+                        [
+                            "--top", str(self.top), "--no-color", "-q",
+                            "build", "--target", "uni_beta-os_v2-reference",
+                            "--partition-gib", "112", "--compress",
+                            "--delete-aea-after", "--delete-decrypted-after",
+                            "userdata",
+                        ]
+                    )
+            self.assertEqual(rc_ok, 0)
+
+            pub_zst = ud_dir / "userdata-root.img.zst"
+            pub_json = ud_dir / "userdata-root.json"
+            pub_sums = ud_dir / "SHA256SUMS"
+            for f in (pub_img, pub_zst, pub_json, pub_sums):
+                self.assertTrue(f.is_file(), msg=f"Missing {f}")
+
+            # Zero host absolute paths in userdata-root.json & userdata-plan.json
+            ud_json_txt = pub_json.read_text(encoding="utf-8")
+            self.assertNotIn(str(self.top), ud_json_txt)
+            ud_report = json.loads(ud_json_txt)
+            self.assertEqual(ud_report["verified_objects"][0]["table_sha256"], exp_tbl_sha)
+            self.assertTrue(ud_report["compressed"])
+            self.assertEqual(ud_report["max_data_gib"], 109)  # 4096 B synthetic root in 112 GiB -> 109 GiB
+            self.assertEqual(
+                ud_report["flash_command"],
+                f"fastboot flash userdata {r_beta.out_dir_rel}/userdata/userdata-root.img",
+            )
+
+            # Verify SHA256SUMS matches every published file
+            sums_lines = [ln.strip() for ln in pub_sums.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(sums_lines), 3)
+            for ln in sums_lines:
+                digest, fname = ln.split("  ", 1)
+                self.assertEqual(hashlib.sha256((ud_dir / fname).read_bytes()).hexdigest(), digest)
+
+            # Verify artifact-manifest.json records status=ok and max_data_gib
+            art_ok = json.loads(
+                (r_beta.out_dir_abs / "manifests" / "artifact-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(art_ok["tasks"]["userdata"]["status"], "ok")
+            self.assertEqual(art_ok["tasks"]["userdata"]["details"]["max_data_gib"], 109)
+
+            # Verify disk hygiene: .aea deleted, .dmg deleted (--delete-decrypted-after), BOTH .json sidecars PRESERVED!
+            self.assertFalse(aea_file.exists())
+            self.assertFalse(dmg_file.exists())
+            self.assertTrue(dmg_json.is_file())
+            self.assertTrue(aea_json.is_file())
+
+            # Verify spotless isolation: zero __pycache__ inside external/
+            pycaches = list((self.top / "external").rglob("__pycache__"))
+            self.assertEqual(pycaches, [])
+        finally:
+            b_toml.write_text(orig_b, encoding="utf-8")
+            (ext_up / "unixnu").unlink(missing_ok=True)
+            (ext_dev / "board.toml").unlink(missing_ok=True)
+            shutil.rmtree(ext_dev / "scripts" / "policies", ignore_errors=True)
+            shutil.rmtree(shared_ipsw, ignore_errors=True)
+            shutil.rmtree(fake_bin, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -256,3 +256,31 @@ uni verify equivalence --target <product>-<release>-<variant> \
 - **L2 digest (`uni-l2-v1`)**: Walks `kernel/src/` without following symlinks, excluding `.git` entries, recording POSIX path, type, executable bit (`mode & 0o111`, intentionally normalizing non-exec bits), file SHA-256, or symlink target.
 - **L3 digest**: Compares `hardware.dtb` SHA-256, normalized ADT SHA-256, node count, sorted node paths, `/device-tree/chosen` properties, total property count, and exact `normalizations_applied` list.
 - **L4 Mach-O comparison**: Pure-Python 64-bit little-endian Mach-O parser verifying `MH_MAGIC_64`, header fields and flags, `LC_SEGMENT_64` layout and section details, entrypoints (`LC_MAIN` / `LC_UNIXTHREAD`), `LC_SYMTAB` runtime symbols (filtering `N_STAB` debug paths; optional when both sides are prelinked `MH_FILESET`), and `__PRELINK_INFO` XML plist `CFBundleIdentifier` sets. Reports `byte_identical`, `structural_equivalent`, or `diff` with first mismatch and records external baselines as `<external>/<basename>` plus SHA-256.
+
+---
+
+## Declarative Userdata Schema (`[userdata]` / `[product.releases.<rel>.userdata]`)
+
+Optional `[userdata]` tables in `BoardConfig.toml`, `[[product]]`, and `[product.releases.<rel>]` configure `m userdata` (`uni build userdata`) strictly across a subprocess boundary. Layers merge in order (`BoardConfig.toml` -> `[[product]]` -> `[product.releases.<rel>]`), with nested maps merging by key and scalars/lists overriding. Secret/credential keys are rejected in declarative TOML.
+
+```toml
+[product.releases.<release>.userdata]
+tool_entry = "build/bin/uni-legacy-userdata"
+legacy_root = "external/unixnu"
+device_dir_rel = "external/<device_repo>"
+os_arg = "<os_profile_arg>"
+default_partition_gib = 112
+reserve_mib = 1024
+guard_blocks = 1024
+compress = false
+
+[[product.releases.<release>.userdata.objects]]
+name = "OS.vroot"
+ipsw_member = "OS"
+manifest_header_rel = "scripts/policies/<os_profile>/OS/manifest.header.bin"
+```
+
+- **Supported keys**: `tool_entry`, `legacy_root`, `device_dir_rel`, `os_arg`, `os_profile_rel`, `default_partition_gib` (positive int), `reserve_mib` (positive int, default `1024`), `guard_blocks` (positive int, default `1024`), `compress` (bool, default `false`), `objects` (array of up to 4 `{ name, ipsw_member, manifest_header_rel }` tables), `local_modules`, `symlink_maps`, `cow_dirs`, `device_symlink_dir_contents`, `extra_env`, and `required_tools`.
+- **Key-independent VerifiedRoot hash tables**: For each entry in `objects`, `uni-legacy-userdata` resolves the decrypted IPSW disk image (reusing cached plain `.dmg` + `.dmg.json` + `.dmg.aea.json` sidecars under shared `out/ipsw/`), computes per-4KiB-block SHA-256 `hashes.bin`, and verifies `image_sha256 == manifest.header.bin[56:88]` and `sha256(hashes.bin) == manifest.header.bin[88:120]` without private keys or policy re-signing.
+- **CLI flags (`m userdata`)**: `--partition-gib <N>`, `--compress` / `--no-compress` (`zstd -T0 -3 --sparse`), `--delete-aea-after` (deletes `.dmg.aea` after `.dmg` + `.dmg.json` + `.dmg.aea.json` verification while preserving `.json` sidecars), `--delete-decrypted-after`, `--dry-run`, and `-j <N>`.
+- **Published outputs (`out/<product>-<release>/<ns>__<name>/userdata/`)**: `userdata-root.img`, `userdata-root.img.zst` (when compressed), sanitized `userdata-root.json` (including `max_data_gib` partition budget), `SHA256SUMS`, and `logs/userdata-plan.json`.

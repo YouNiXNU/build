@@ -1235,6 +1235,373 @@ def run_package(
         }
 
 
+def run_userdata(
+    resolved: ResolvedTarget,
+    *,
+    jobs: int | None = None,
+    partition_gib: int | None = None,
+    compress: bool | None = None,
+    delete_aea_after: bool = False,
+    delete_decrypted_after: bool = False,
+    dry_run: bool = False,
+    logger: Logger | None = None,
+) -> dict[str, Any]:
+    """Run declarative userdata image build (`m userdata`) via subprocess boundary."""
+    eff_jobs = resolve_jobs(jobs)
+    with target_lock(resolved):
+        refs = write_resolution_manifests(resolved)
+        ud_cfg = resolved.effective_config.get("userdata") or {}
+        if not ud_cfg:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                missing_prerequisites=[
+                    "config: [userdata] / [product.releases.<rel>.userdata] is not configured"
+                ],
+            )
+            raise BuildExecutionError(
+                "m userdata failed: target has no declarative [userdata] configuration"
+            )
+
+        missing: list[str] = []
+        for t in ud_cfg.get("required_tools") or []:
+            if _check_tool_in_path(t) is None:
+                missing.append(f"tool: '{t}' not found in PATH")
+
+        eff_dry_run = bool(dry_run or os.environ.get("UNI_LEGACY_USERDATA_DRY_RUN") == "1")
+        eff_compress = bool(ud_cfg.get("compress", False)) if compress is None else bool(compress)
+        if eff_compress and not eff_dry_run and _check_tool_in_path("zstd") is None:
+            missing.append("tool: 'zstd' not found in PATH (required for --compress)")
+
+        tool_entry_rel = ud_cfg.get("tool_entry") or "build/bin/uni-legacy-userdata"
+        try:
+            tool_entry_abs = _resolve_workspace_or_device_path(
+                resolved.top, resolved.device.device_dir, tool_entry_rel, "userdata.tool_entry"
+            )
+        except UniError as exc:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                details={"step": "validate_tool_entry", "error": str(exc)},
+            )
+            raise
+
+        if not tool_entry_abs.is_file():
+            missing.append(f"file: userdata.tool_entry '{tool_entry_rel}' not found")
+
+        if missing:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                missing_prerequisites=missing,
+            )
+            raise BuildExecutionError(
+                "m userdata failed: missing prerequisites:\n  - " + "\n  - ".join(missing)
+            )
+
+        out_logs_dir = resolved.out_dir_abs / "logs"
+        if out_logs_dir.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write build logs into symlinked directory '{rel_posix(out_logs_dir, resolved.top)}'"
+            )
+        out_logs_dir.mkdir(parents=True, exist_ok=True)
+        ts_stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        run_log_path = out_logs_dir / f"uni-output_{ts_stamp}.{os.getpid()}.log"
+        if run_log_path.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write symlinked build log '{rel_posix(run_log_path, resolved.top)}'"
+            )
+
+        ud_root = resolved.out_dir_abs / "userdata"
+        if ud_root.is_symlink():
+            raise BuildExecutionError(
+                f"Refusing to write userdata outputs into symlinked directory '{rel_posix(ud_root, resolved.top)}'"
+            )
+        ud_root.mkdir(parents=True, exist_ok=True)
+
+        run_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("UNIXNU_LAB_USER", "UNIXNU_LAB_PASSWORD", "UNI_PKG_USER_STDIN")
+        }
+        run_env.update(
+            {
+                "UNI_TOP": str(resolved.top),
+                "UNI_TARGET": resolved.canonical_target,
+                "UNI_OUT_DIR": str(resolved.out_dir_abs),
+                "UNI_EFFECTIVE_CONFIG": str(resolved.top / refs["effective_config"]["path"]),
+                "JOBS": str(eff_jobs),
+                "UNI_JOBS": str(eff_jobs),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+
+        cmd = [str(tool_entry_abs), "-j", str(eff_jobs)]
+        if eff_dry_run:
+            cmd.append("--dry-run")
+        if partition_gib is not None:
+            cmd.extend(["--partition-gib", str(partition_gib)])
+        if compress is True:
+            cmd.append("--compress")
+        elif compress is False:
+            cmd.append("--no-compress")
+        if delete_aea_after:
+            cmd.append("--delete-aea-after")
+        if delete_decrypted_after:
+            cmd.append("--delete-decrypted-after")
+        if logger is not None and not logger.out_color:
+            cmd.append("--no-color")
+
+        build_timeout: float | None = None
+        raw_bt = os.environ.get("UNI_BUILD_TIMEOUT")
+        if raw_bt and raw_bt.strip():
+            try:
+                v = float(raw_bt.strip())
+                if v > 0:
+                    build_timeout = v
+            except ValueError:
+                pass
+
+        stream_live = (
+            os.environ.get("UNI_STREAM_BUILD_OUTPUT") == "1"
+            or (logger is not None and not logger.quiet)
+        )
+        collected_lines: list[str] = []
+
+        def _terminate_pg(proc: subprocess.Popen[bytes]) -> None:
+            pgid: int | None = None
+            try:
+                pgid = os.getpgid(proc.pid)
+            except ProcessLookupError:
+                return
+            except OSError:
+                pgid = None
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except (ProcessLookupError, OSError):
+                return
+            try:
+                proc.wait(timeout=0.3)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        try:
+            with run_log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
+                def _emit_line(raw_line: str) -> None:
+                    plain = strip_ansi(raw_line.rstrip("\r\n"))
+                    log_fh.write(plain + "\n")
+                    collected_lines.append(plain)
+                    if stream_live:
+                        if logger is not None:
+                            styled = colorize_subprocess_line(
+                                plain, use_color=logger.out_color, use_256=logger.use_256
+                            )
+                            logger.stdout.write(styled + "\n")
+                            logger.stdout.flush()
+                        else:
+                            sys.stdout.write(plain + "\n")
+                            sys.stdout.flush()
+
+                deadline = (time.monotonic() + build_timeout) if build_timeout is not None else None
+                with subprocess.Popen(
+                    cmd,
+                    env=run_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                    process_group=0,
+                ) as proc:
+                    try:
+                        assert proc.stdout is not None
+                        fd = proc.stdout.fileno()
+                        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        pending = ""
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(fd, selectors.EVENT_READ)
+                            while True:
+                                if deadline is not None:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise subprocess.TimeoutExpired(cmd, build_timeout or 0.0)
+                                    wait_slice: float | None = min(remaining, 0.2)
+                                else:
+                                    wait_slice = 0.2
+                                events = sel.select(timeout=wait_slice)
+                                if events:
+                                    chunk = os.read(fd, 4096)
+                                    if not chunk:
+                                        break
+                                    pending += decoder.decode(chunk, final=False)
+                                    while "\n" in pending:
+                                        line, pending = pending.split("\n", 1)
+                                        _emit_line(line)
+                        pending += decoder.decode(b"", final=True)
+                        if pending:
+                            _emit_line(pending)
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 and proc.poll() is None:
+                                raise subprocess.TimeoutExpired(cmd, build_timeout or 0.0)
+                            proc.wait(timeout=max(0.0, remaining))
+                        else:
+                            proc.wait()
+                        rc = int(proc.returncode)
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                        _terminate_pg(proc)
+                        raise
+        except subprocess.TimeoutExpired as exc:
+            rotate_logs(out_logs_dir, prefix="uni-output_", keep=8)
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                details={"step": "userdata", "error": f"timed out after {build_timeout}s"},
+            )
+            raise BuildExecutionError(f"m userdata timed out after {build_timeout}s") from exc
+
+        rotate_logs(out_logs_dir, prefix="uni-output_", keep=8)
+
+        if rc != 0:
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                details={"step": "userdata", "returncode": rc},
+            )
+            extracted = extract_failure_block("\n".join(collected_lines))
+            if len(extracted) > 4000:
+                extracted = extracted[-4000:]
+            raise BuildExecutionError(f"m userdata failed (exit {rc}): {extracted}")
+
+        plan_file = ud_root / "logs" / "userdata-plan.json"
+        plan_data: dict[str, Any] = {}
+        if plan_file.is_file():
+            try:
+                plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                plan_data = {}
+
+        if eff_dry_run:
+            dry_details: dict[str, Any] = {
+                "dry_run": True,
+                "output_log": rel_posix(run_log_path, resolved.top),
+            }
+            if plan_file.is_file():
+                dry_details["plan_path"] = rel_posix(plan_file, resolved.top)
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="dry_run",
+                artifacts=[],
+                details=dry_details,
+            )
+            return {
+                "artifacts": [],
+                "dry_run": True,
+                "details": dry_details,
+                "output_log": rel_posix(run_log_path, resolved.top),
+            }
+
+        artifacts: list[dict[str, Any]] = []
+        ud_json = ud_root / "userdata-root.json"
+        ud_sums = ud_root / "SHA256SUMS"
+        for name, kind in (
+            ("userdata-root.img", "userdata_image"),
+            ("userdata-root.img.zst", "userdata_compressed_image"),
+            ("userdata-root.json", "userdata_report"),
+            ("SHA256SUMS", "userdata_checksums"),
+        ):
+            cand = ud_root / name
+            if cand.is_file() and not cand.is_symlink():
+                artifacts.append(
+                    {
+                        "kind": kind,
+                        "name": name,
+                        "path": rel_posix(cand, resolved.top),
+                        "sha256": sha256_file(cand),
+                        "bytes": cand.stat().st_size,
+                    }
+                )
+
+        if not any(a["kind"] == "userdata_image" for a in artifacts):
+            write_artifact_manifest(
+                resolved,
+                manifest_refs=refs,
+                task="userdata",
+                status="failed",
+                artifacts=[],
+                details={"step": "verify_outputs"},
+            )
+            raise BuildExecutionError(
+                "m userdata command exited 0 but produced no userdata-root.img under userdata/"
+            )
+
+        ud_details: dict[str, Any] = {
+            "output_log": rel_posix(run_log_path, resolved.top),
+        }
+        if plan_file.is_file():
+            ud_details["plan_path"] = rel_posix(plan_file, resolved.top)
+        if plan_data.get("max_data_gib") is not None:
+            ud_details["max_data_gib"] = plan_data["max_data_gib"]
+        if plan_data.get("partition_budget") is not None:
+            ud_details["partition_budget"] = plan_data["partition_budget"]
+        elif ud_json.is_file():
+            try:
+                jdata = json.loads(ud_json.read_text(encoding="utf-8"))
+                if jdata.get("max_data_gib") is not None:
+                    ud_details["max_data_gib"] = jdata["max_data_gib"]
+                if jdata.get("partition_budget") is not None:
+                    ud_details["partition_budget"] = jdata["partition_budget"]
+            except (OSError, json.JSONDecodeError):
+                pass
+        if ud_sums.is_file():
+            ud_details["checksums_path"] = rel_posix(ud_sums, resolved.top)
+
+        write_artifact_manifest(
+            resolved,
+            manifest_refs=refs,
+            task="userdata",
+            status="ok",
+            artifacts=artifacts,
+            details=ud_details,
+        )
+        return {
+            "artifacts": artifacts,
+            "details": ud_details,
+            "output_log": rel_posix(run_log_path, resolved.top),
+        }
+
+
 def _validate_clean_target_path(resolved: ResolvedTarget) -> Path:
     """Validate out/ and target output paths BEFORE creating any locks or deleting anything."""
     out_root_raw = resolved.top / "out"
